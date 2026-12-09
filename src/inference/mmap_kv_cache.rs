@@ -300,6 +300,11 @@ impl MmapLayerKv {
             return Ok(0);
         }
 
+        // Windows cannot extend a file while it has a mapped view. Drop both
+        // views before appending, then recreate them after the writes complete.
+        self.cold_key_mmap = None;
+        self.cold_value_mmap = None;
+
         // Create/open backing files if needed
         if self.cold_key_file.is_none() {
             let key_path = self
@@ -500,6 +505,31 @@ mod tests {
         assert_eq!(k[0], 1.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_repeated_spills_preserve_entries_and_release_backing_files() {
+        let dir = test_dir();
+        {
+            // Keep only a few entries hot so every later append extends files
+            // that were mapped by the preceding spill (important on Windows).
+            let mut cache = MmapKvCache::new(1, 2, 4, 128, 256, &dir).unwrap();
+            for pos in 0..100 {
+                cache
+                    .append(0, vec![pos as f32; 8], vec![-(pos as f32); 8])
+                    .unwrap();
+                for previous in 0..=pos {
+                    assert_eq!(cache.key_at(0, previous, 1), &[previous as f32; 4]);
+                    assert_eq!(cache.value_at(0, previous, 0), &[-(previous as f32); 4]);
+                }
+            }
+            assert!(cache.cold_positions() > 0);
+            assert!(dir.join("layer_0_keys.bin").exists());
+        }
+        assert!(
+            !dir.exists(),
+            "drop must close mapped views and remove backing files"
+        );
     }
 
     #[test]

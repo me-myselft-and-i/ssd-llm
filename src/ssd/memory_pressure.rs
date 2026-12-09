@@ -1,4 +1,4 @@
-//! Adaptive Memory Pressure Monitor for macOS
+//! Adaptive Memory Pressure Monitor for macOS and Windows
 //!
 //! Uses the Mach `host_statistics64` API to query real-time VM statistics
 //! and detect memory pressure levels. The monitor runs on a background thread
@@ -10,7 +10,7 @@
 //! - **Critical** — reduce budget to 50%, disable prefetch, force evictions
 //! - **Urgent** — reduce budget to 25%, emergency eviction, pause new loads
 //!
-//! On non-macOS platforms the monitor is a no-op that always reports Normal.
+//! Windows uses GlobalMemoryStatusEx. Other platforms currently report Normal.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -144,6 +144,25 @@ impl Default for MonitorConfig {
     }
 }
 
+impl MonitorConfig {
+    fn classify(&self, total: u64, available: u64) -> PressureLevel {
+        let ratio = if total == 0 {
+            1.0
+        } else {
+            available as f64 / total as f64
+        };
+        if ratio < self.urgent_threshold {
+            PressureLevel::Urgent
+        } else if ratio < self.critical_threshold {
+            PressureLevel::Critical
+        } else if ratio < self.warning_threshold {
+            PressureLevel::Warning
+        } else {
+            PressureLevel::Normal
+        }
+    }
+}
+
 /// Memory pressure monitor handle
 pub struct MemoryPressureMonitor {
     state: PressureState,
@@ -196,7 +215,7 @@ impl MemoryPressureMonitor {
 
         loop {
             if let Some(snap) = query_vm_stats() {
-                let level = snap.pressure;
+                let level = config.classify(snap.total_bytes, snap.available_bytes);
                 if level != prev_level {
                     match level {
                         PressureLevel::Normal => {
@@ -316,22 +335,8 @@ fn query_vm_stats() -> Option<MemorySnapshot> {
             .saturating_add(compressed);
         let available = free.saturating_add(inactive);
 
-        let ratio = if total > 0 {
-            available as f64 / total as f64
-        } else {
-            1.0
-        };
-
         // Use default thresholds for classification
-        let pressure = if ratio < 0.05 {
-            PressureLevel::Urgent
-        } else if ratio < 0.10 {
-            PressureLevel::Critical
-        } else if ratio < 0.20 {
-            PressureLevel::Warning
-        } else {
-            PressureLevel::Normal
-        };
+        let pressure = MonitorConfig::default().classify(total, available);
 
         Some(MemorySnapshot {
             total_bytes: total,
@@ -347,8 +352,35 @@ fn query_vm_stats() -> Option<MemorySnapshot> {
     }
 }
 
-/// Fallback for non-macOS: always reports Normal
-#[cfg(not(target_os = "macos"))]
+/// Query Windows physical memory availability (including reclaimable standby pages).
+#[cfg(windows)]
+fn query_vm_stats() -> Option<MemorySnapshot> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        debug!(error = %std::io::Error::last_os_error(), "GlobalMemoryStatusEx failed");
+        return None;
+    }
+    let total = status.ullTotalPhys;
+    let available = status.ullAvailPhys;
+    Some(MemorySnapshot {
+        total_bytes: total,
+        free_bytes: available,
+        active_bytes: total.saturating_sub(available),
+        // Windows does not expose these Mach-specific categories through this API.
+        inactive_bytes: 0,
+        wired_bytes: 0,
+        compressed_bytes: 0,
+        available_bytes: available,
+        pressure: MonitorConfig::default().classify(total, available),
+        timestamp: Instant::now(),
+    })
+}
+
+/// Fallback for platforms without a native memory monitor.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn query_vm_stats() -> Option<MemorySnapshot> {
     Some(MemorySnapshot {
         total_bytes: 0,
@@ -539,22 +571,22 @@ mod tests {
 
     #[test]
     fn test_snapshot_available() {
-        // On macOS this will return real stats, on other platforms a zero stub
+        // macOS and Windows return real stats; other platforms use a zero stub.
         let snap = MemoryPressureMonitor::snapshot();
         assert!(snap.is_some());
 
         let snap = snap.unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
-            // On macOS, total should be > 0
-            assert!(snap.total_bytes > 0, "total_bytes should be > 0 on macOS");
+            assert!(snap.total_bytes > 0, "total_bytes should be > 0");
+            assert!(snap.available_bytes <= snap.total_bytes);
             assert!(
                 snap.total_bytes > 1_000_000_000,
                 "total should be at least 1GB, got {} bytes",
                 snap.total_bytes
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             assert_eq!(snap.pressure, PressureLevel::Normal);
         }
@@ -567,5 +599,26 @@ mod tests {
         assert_eq!(config.warning_threshold, 0.20);
         assert_eq!(config.critical_threshold, 0.10);
         assert_eq!(config.urgent_threshold, 0.05);
+    }
+
+    #[test]
+    fn test_pressure_thresholds_and_custom_configuration() {
+        let config = MonitorConfig::default();
+        for (available, expected) in [
+            (0, PressureLevel::Urgent),
+            (4, PressureLevel::Urgent),
+            (5, PressureLevel::Critical),
+            (10, PressureLevel::Warning),
+            (20, PressureLevel::Normal),
+            (100, PressureLevel::Normal),
+        ] {
+            assert_eq!(config.classify(100, available), expected);
+        }
+        assert_eq!(config.classify(0, 0), PressureLevel::Normal);
+        let custom = MonitorConfig {
+            warning_threshold: 0.5,
+            ..config
+        };
+        assert_eq!(custom.classify(100, 25), PressureLevel::Warning);
     }
 }

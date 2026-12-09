@@ -1,5 +1,10 @@
 # ssd-llm 🚀
 
+> **Windows support in this fork:** native 64-bit Windows CPU inference, SSD
+> prefetching, memory-pressure monitoring, and console shutdown. See the
+> [Windows guide](WINDOWS.md) for PowerShell installation and usage. GPU
+> acceleration currently uses Metal on macOS; Windows uses the CPU backend.
+
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/redbasecap)
 
 **Run 70B+ LLMs on Apple Silicon by using SSD as extended memory.**
