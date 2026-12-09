@@ -138,15 +138,15 @@ impl ApiServer {
             None
         };
 
-        // Graceful shutdown via SIGINT/SIGTERM
+        // Native console control events on Windows; SIGINT/SIGTERM on Unix.
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
 
         // Set up signal handler
-        ctrlc_register(move || {
+        ctrlc::set_handler(move || {
             warn!("Shutdown signal received, stopping server...");
             shutdown_clone.store(true, Ordering::SeqCst);
-        });
+        })?;
 
         // Set non-blocking so we can check shutdown flag
         listener.set_nonblocking(true)?;
@@ -183,31 +183,10 @@ impl ApiServer {
     }
 }
 
-/// Register a ctrl-c handler (simplified, no external crate)
-fn ctrlc_register<F: FnOnce() + Send + 'static>(handler: F) {
-    let handler = std::sync::Mutex::new(Some(handler));
-    unsafe {
-        libc::signal(libc::SIGINT, (signal_handler as *const ()) as usize);
-        libc::signal(libc::SIGTERM, (signal_handler as *const ()) as usize);
-    }
-    // Store handler in a static
-    *SHUTDOWN_HANDLER.lock().unwrap() = Some(Box::new(move || {
-        if let Some(f) = handler.lock().unwrap().take() {
-            f();
-        }
-    }));
-}
-
-static SHUTDOWN_HANDLER: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-
-extern "C" fn signal_handler(_sig: libc::c_int) {
-    if let Some(handler) = SHUTDOWN_HANDLER.lock().unwrap().take() {
-        handler();
-    }
-}
-
 fn handle_connection(mut stream: TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
+    // Winsock accepts inherit the listener's nonblocking mode. The request
+    // parser uses blocking reads, so restore blocking mode on each connection.
+    stream.set_nonblocking(false)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;

@@ -309,13 +309,23 @@ fn parse_toml_simple(content: &str) -> HashMap<String, String> {
 
 /// Get platform config directory
 fn dirs_config() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+            })
+            .map(|dir| dir.join("ssd-llm"))
+    }
     #[cfg(target_os = "macos")]
     {
         std::env::var("HOME")
             .ok()
             .map(|h| PathBuf::from(h).join(".config").join("ssd-llm"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         std::env::var("XDG_CONFIG_HOME")
             .ok()

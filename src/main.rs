@@ -24,7 +24,7 @@ use tracing::info;
 #[command(
     name = "ssd-llm",
     version,
-    about = "Run 70B+ LLMs on Apple Silicon via SSD streaming"
+    about = "Run LLMs via SSD streaming (macOS Metal; Windows/Linux CPU)"
 )]
 struct Cli {
     #[command(subcommand)]

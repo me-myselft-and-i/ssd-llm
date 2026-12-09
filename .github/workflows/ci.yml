@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
         # macOS runners ship Xcode (Metal toolchain); on Linux all Metal code
-        # paths are compiled out via #[cfg(target_os = "macos")], so the suite
-        # is CPU-only there.
+        # paths are compiled out on Linux/Windows, so those suites are CPU-only.
       - run: cargo test
+      - name: Build native Windows executable
+        if: runner.os == 'Windows'
+        run: cargo build --release
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.x'
+      - name: Windows CLI, API, and console shutdown smoke test
+        if: runner.os == 'Windows'
+        run: python scripts/smoke_test.py --binary target/release/ssd-llm.exe
+      - name: Package Windows executable and license
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/windows-x64 -Force | Out-Null
+          Copy-Item -LiteralPath target/release/ssd-llm.exe, LICENSE, WINDOWS.md -Destination dist/windows-x64
+      - name: Upload native Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssd-llm-windows-x64
+          path: dist/windows-x64/

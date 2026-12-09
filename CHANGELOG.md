@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Windows port (this fork)
+
+- Add native Windows CPU support to CI, with a release executable artifact and
+  an end-to-end CLI/API/shutdown smoke test using a checksum-verified tiny model.
+- Prefetch mapped model ranges with `PrefetchVirtualMemory` and query physical
+  memory availability with `GlobalMemoryStatusEx`.
+- Discover per-user configuration under `%APPDATA%\ssd-llm`, falling back to
+  `%USERPROFILE%\AppData\Roaming\ssd-llm`.
+- Handle Windows console control events with `ctrlc`, preserving Unix signal
+  handling and saving the prompt cache on graceful server shutdown.
+- Restore blocking mode on accepted sockets: Winsock inherits the nonblocking
+  listener mode, while the HTTP parser expects blocking reads.
+- Unmap KV-cache files before extending them, and test repeated spills, data
+  preservation, and backing-file cleanup on Windows.
+- Validate tensor ranges, including overflow, before using OS prefetch hints.
+- Windows GPU acceleration is not included; Metal remains the macOS backend.
+
 ### Added
 
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on both macOS and Linux runners.
