@@ -28,7 +28,7 @@ ssd-llm --help
 ```
 
 The Windows CI job also uploads `ssd-llm-windows-x64`, containing the release
-executable, to the workflow run's artifacts. Extract the artifact and run
+executable, license, and this guide, to the workflow run's artifacts. Extract the artifact and run
 `ssd-llm.exe` from PowerShell.
 
 ## Run a model
@@ -114,7 +114,7 @@ Unicode, CLI generation, API health, model listing, Ollama generation, OpenAI
 chat, and Ctrl+Break shutdown with prompt-cache persistence. The console used
 by the Windows test is isolated and hidden.
 
-For offline testing, supply an existing compatible GGUF model:
+For offline testing, supply an existing small compatible GGUF model:
 
 ```powershell
 python scripts\smoke_test.py --binary target\release\ssd-llm.exe --model 'C:\Models\test model.gguf'
