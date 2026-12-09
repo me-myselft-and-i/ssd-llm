@@ -31,6 +31,11 @@ The Windows CI job also uploads `ssd-llm-windows-x64`, containing the release
 executable, license, and this guide, to the workflow run's artifacts. Extract the artifact and run
 `ssd-llm.exe` from PowerShell.
 
+The prebuilt MSVC executable requires the
+[Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+If Windows reports that `VCRUNTIME140.dll` is missing, install that runtime.
+Running a prebuilt executable does not require Rust or Visual Studio Build Tools.
+
 ## Run a model
 
 The downloader invokes `curl.exe`, supplied by current Windows 10/11 versions.
