@@ -59,6 +59,9 @@ struct ModelContext {
     adaptive_pinner: Option<crate::model::cache::AdaptiveLayerPinner>,
 }
 
+/// How long to wait for each read of a request before dropping the client.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The API server
 pub struct ApiServer {
     config: ServerConfig,
@@ -156,6 +159,10 @@ impl ApiServer {
         while !shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _addr)) => {
+                    if let Err(e) = prepare_connection(&stream) {
+                        error!("Could not configure connection: {}", e);
+                        continue;
+                    }
                     let ctx = Arc::clone(&ctx);
                     if let Err(e) = handle_connection(stream, &ctx) {
                         error!("Request error: {}", e);
@@ -205,6 +212,18 @@ extern "C" fn signal_handler(_sig: libc::c_int) {
     if let Some(handler) = SHUTDOWN_HANDLER.lock().unwrap().take() {
         handler();
     }
+}
+
+/// Make an accepted connection blocking, with a read timeout.
+///
+/// On Windows an accepted socket inherits the listener's non-blocking mode,
+/// so reading a request whose body arrives in a later packet (as
+/// .NET/PowerShell sends it) failed with WouldBlock and the connection was
+/// dropped. Requests are served one at a time, so a client that sends nothing
+/// must not hold the server forever.
+fn prepare_connection(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))
 }
 
 fn handle_connection(mut stream: TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
@@ -1298,6 +1317,47 @@ fn extract_chat_messages(json: &str) -> Vec<crate::api::openai::ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request whose body arrives after its headers (how PowerShell's
+    /// Invoke-RestMethod sends it) must be read whole, even though the
+    /// listener is non-blocking.
+    #[test]
+    fn test_request_body_in_a_later_packet_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            c.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.write_all(b"body").unwrap();
+        });
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        prepare_connection(&stream).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = [0u8; 4];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"body");
+        client.join().unwrap();
+    }
 
     #[test]
     fn test_extract_embedding_inputs_single_string() {
