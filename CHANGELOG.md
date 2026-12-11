@@ -4,6 +4,8 @@
 
 ### Added
 
+- **NVIDIA CUDA backend** (`--features cuda`, `src/cuda/`): on Windows and Linux, the Q/K/V and attention output projections, the SwiGLU FFN and the vocabulary projection run on an NVIDIA GPU. The kernels are compiled at startup with NVRTC to native code for the detected GPU, so they load on drivers older than the toolkit. The driver and NVRTC are loaded at runtime, so building needs no CUDA Toolkit. Weights are kept in VRAM as fp16 in a content-addressed cache that admits tensors while they fit and doesn't thrash on the layer-cyclic access pattern; anything that doesn't fit runs on the CPU. A startup self-test compares GPU and CPU results and turns the backend off on a mismatch. Configured with `SSD_LLM_NO_CUDA`, `SSD_LLM_CUDA_DEVICE` and `SSD_LLM_CUDA_VRAM_MB`.
+- The startup banner reports the CUDA device, or why no GPU backend is in use, instead of `Metal not available` on non-macOS systems.
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on both macOS and Linux runners.
 
 ### Fixed
