@@ -327,33 +327,31 @@ impl SimpleTokenizer {
         ids
     }
 
-    /// Decode token IDs back to text
+    /// Decode token IDs back to text. Byte tokens (`<0x0A>`) become their
+    /// bytes, so a character split across several of them is reassembled.
     pub fn decode(&self, tokens: &[u32]) -> String {
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         for &id in tokens {
             if id == self.bos_id || id == self.eos_id {
                 continue;
             }
-            if let Some(token) = self.id_to_token.get(id as usize) {
-                // Replace SentencePiece space marker
-                text.push_str(&token.replace('▁', " "));
-            } else {
-                text.push_str(&format!("[unk_{}]", id));
+            match self.id_to_token.get(id as usize) {
+                Some(token) => match byte_token(token) {
+                    Some(b) => bytes.push(b),
+                    // Replace SentencePiece space marker
+                    None => bytes.extend_from_slice(token.replace('▁', " ").as_bytes()),
+                },
+                None => bytes.extend_from_slice(format!("[unk_{}]", id).as_bytes()),
             }
         }
-        text
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// Decode a single token ID
+    /// Decode a single token ID. A byte token that is only part of a
+    /// multi-byte character can't be shown alone and comes out as U+FFFD;
+    /// use [`decode`](Self::decode) on the whole sequence to avoid that.
     pub fn decode_token(&self, id: u32) -> String {
-        if id == self.bos_id || id == self.eos_id {
-            return String::new();
-        }
-        if let Some(token) = self.id_to_token.get(id as usize) {
-            token.replace('▁', " ")
-        } else {
-            format!("[unk_{}]", id)
-        }
+        self.decode(&[id])
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -364,6 +362,15 @@ impl SimpleTokenizer {
     pub fn is_special(&self, id: u32) -> bool {
         id == self.bos_id || id == self.eos_id || id == 0
     }
+}
+
+/// The byte a SentencePiece byte-fallback token such as `<0x0A>` stands for.
+fn byte_token(token: &str) -> Option<u8> {
+    let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
 }
 
 #[cfg(test)]
@@ -402,6 +409,23 @@ mod tests {
             add_bos: true,
             has_merges: true,
         }
+    }
+
+    #[test]
+    fn test_decode_byte_tokens() {
+        let mut tok = make_test_tokenizer();
+        // "é" is 0xC3 0xA9 in UTF-8, split over two byte tokens.
+        for t in ["<0x0A>", "<0xC3>", "<0xA9>", "<0x0a>", "<0x0AA>"] {
+            tok.token_to_id
+                .insert(t.to_string(), tok.id_to_token.len() as u32);
+            tok.id_to_token.push(t.to_string());
+        }
+        let (nl, c3, a9, lower, long) = (11, 12, 13, 14, 15);
+        assert_eq!(tok.decode(&[10, nl, 10]), " hello\n hello");
+        assert_eq!(tok.decode(&[c3, a9]), "\u{e9}");
+        assert_eq!(tok.decode_token(nl), "\n");
+        assert_eq!(tok.decode(&[lower]), "\n");
+        assert_eq!(tok.decode(&[long]), "<0x0AA>");
     }
 
     #[test]
