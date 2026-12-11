@@ -173,6 +173,44 @@ impl MetalCompute {
         self.matvec_f32_offload(w, x, out_dim, in_dim)
     }
 
+    /// Batched projection for prefill (see [`matmul_f32_cpu`]): CUDA when
+    /// active and the weight fits in VRAM, multi-threaded CPU otherwise.
+    pub fn matmul_f32(
+        &self,
+        w: &[f32],
+        xs: &[f32],
+        n_tok: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Vec<f32> {
+        if let Some(cuda) = self.cuda {
+            if let Some(y) = cuda.matmul_f32(w, xs, n_tok, out_dim, in_dim) {
+                return y;
+            }
+        }
+        matmul_f32_cpu(w, xs, n_tok, out_dim, in_dim)
+    }
+
+    /// Batched SwiGLU FFN for prefill; `xs` and the result are token-major
+    /// n_tok × n_embd.
+    pub fn feed_forward_batched_f32(
+        &self,
+        xs: &[f32],
+        n_tok: usize,
+        w_gate: &[f32],
+        w_up: &[f32],
+        w_down: &[f32],
+        n_embd: usize,
+    ) -> Vec<f32> {
+        if let Some(cuda) = self.cuda {
+            if let Some(y) = cuda.feed_forward_batched_f32(xs, n_tok, w_gate, w_up, w_down, n_embd)
+            {
+                return y;
+            }
+        }
+        feed_forward_batched_f32_cpu(xs, n_tok, w_gate, w_up, w_down, n_embd)
+    }
+
     /// Matrix-vector multiply on a discrete GPU (CUDA) when one is active and
     /// the weight can be kept resident in VRAM; CPU SIMD otherwise. Never uses
     /// Metal, so callers that were CPU-only on macOS stay CPU-only there.
@@ -449,57 +487,58 @@ fn matvec_f32_kernel(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec
     }
 }
 
-/// Below this many multiply-adds, starting threads costs more than it saves.
-const PAR_MIN_WORK: usize = 1 << 18;
+#[cfg(test)]
+use crate::parallel::PAR_MIN_WORK;
+pub(crate) use crate::parallel::{par_rows, par_rows_by};
 
-/// Number of worker threads for CPU matvecs: the available cores, capped
-/// at 16 because the work is memory-bound well before that. Set
-/// SSD_LLM_THREADS to override (1 disables threading).
-pub fn cpu_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("SSD_LLM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(16)
-            })
-    })
-}
-
-/// Split `out` into contiguous row ranges and run `f(first_row, rows)` on
-/// each, in parallel when `work` (the multiply-adds involved) is large.
-pub(crate) fn par_rows<F>(out: &mut [f32], work: usize, f: F)
-where
-    F: Fn(usize, &mut [f32]) + Sync,
-{
-    let n = out.len();
-    let threads = if work < PAR_MIN_WORK {
-        1
-    } else {
-        cpu_threads().min(n.div_ceil(16)).max(1)
-    };
-    if threads <= 1 {
-        f(0, out);
-        return;
-    }
-    let chunk = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        let f = &f;
-        let mut chunks = out.chunks_mut(chunk).enumerate();
-        // Run the first chunk on this thread instead of idling.
-        let first = chunks.next();
-        for (i, ys) in chunks {
-            s.spawn(move || f(i * chunk, ys));
-        }
-        if let Some((_, ys)) = first {
-            f(0, ys);
+/// Batched projection: `xs` holds `n_tok` token vectors (token-major,
+/// n_tok × in_dim); returns token-major n_tok × out_dim with y_t = W × x_t.
+/// Each weight row is dotted with every token while it is in L1 cache, so
+/// the weights are read from memory once per batch instead of once per token.
+pub fn matmul_f32_cpu(
+    w: &[f32],
+    xs: &[f32],
+    n_tok: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<f32> {
+    // Output is computed row-major by weight row (out_dim × n_tok), then
+    // transposed, so threads own disjoint weight rows.
+    let mut by_row = vec![0.0f32; out_dim * n_tok];
+    par_rows_by(&mut by_row, n_tok, out_dim * in_dim * n_tok, |first, ys| {
+        for (i, yr) in ys.chunks_mut(n_tok).enumerate() {
+            let r = first + i;
+            let row = &w[r * in_dim..(r + 1) * in_dim];
+            for (t, y) in yr.iter_mut().enumerate() {
+                *y = dot_f32_lanes(row, &xs[t * in_dim..(t + 1) * in_dim]);
+            }
         }
     });
+    let mut y = vec![0.0f32; n_tok * out_dim];
+    for r in 0..out_dim {
+        for t in 0..n_tok {
+            y[t * out_dim + r] = by_row[r * n_tok + t];
+        }
+    }
+    y
+}
+
+/// CPU batched SwiGLU FFN: W_down × (silu(W_gate × x) ⊙ (W_up × x)) per token.
+pub fn feed_forward_batched_f32_cpu(
+    xs: &[f32],
+    n_tok: usize,
+    w_gate: &[f32],
+    w_up: &[f32],
+    w_down: &[f32],
+    n_embd: usize,
+) -> Vec<f32> {
+    let n_ff = w_gate.len() / n_embd.max(1);
+    let mut gate = matmul_f32_cpu(w_gate, xs, n_tok, n_ff, n_embd);
+    let up = matmul_f32_cpu(w_up, xs, n_tok, n_ff, n_embd);
+    for (g, u) in gate.iter_mut().zip(&up) {
+        *g = *g / (1.0 + (-*g).exp()) * u;
+    }
+    matmul_f32_cpu(w_down, &gate, n_tok, n_embd, n_ff)
 }
 
 /// Portable matvec: 16 independent accumulators per row, which LLVM turns
@@ -929,6 +968,28 @@ mod tests {
         let got = matvec_quantized_cpu(&raw, &x, rows, cols, GgmlType::Q8_0).unwrap();
         let want = reference_matvec(GgmlType::Q8_0, &raw, &x, rows, cols);
         assert_matvec_close("q8_0", &got, &want, 1e-4);
+    }
+
+    #[test]
+    fn test_matmul_f32_cpu_matches_matvec_per_token() {
+        // Large enough to be split across threads.
+        let (out_dim, in_dim, n_tok) = (300, 260, 9);
+        let w: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| ((i * 37 % 101) as f32 / 101.0) - 0.4)
+            .collect();
+        let xs: Vec<f32> = (0..n_tok * in_dim)
+            .map(|i| ((i % 13) as f32 - 6.0) / 7.0)
+            .collect();
+        let got = matmul_f32_cpu(&w, &xs, n_tok, out_dim, in_dim);
+        for t in 0..n_tok {
+            let want = matvec_f32_simd(&w, &xs[t * in_dim..(t + 1) * in_dim], out_dim, in_dim);
+            assert_matvec_close(
+                &format!("token {t}"),
+                &got[t * out_dim..(t + 1) * out_dim],
+                &want,
+                1e-5,
+            );
+        }
     }
 
     #[test]

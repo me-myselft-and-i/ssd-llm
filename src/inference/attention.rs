@@ -202,47 +202,49 @@ pub fn multi_head_attention_fused_rope(
 
     // Append K, V to cache (already RoPE'd)
     kv_cache.append(k, v);
-
     let seq_len = kv_cache.seq_len();
-    let scale = 1.0 / (head_dim as f32).sqrt();
-    let kv_group_size = (n_head / n_head_kv).max(1);
-
-    let mut attn_output = vec![0.0f32; n_embd];
-
-    for h in 0..n_head {
-        let kv_h = h / kv_group_size;
-        let q_offset = h * head_dim;
-        let q_head = &q[q_offset..q_offset + head_dim];
-
-        let mut scores = Vec::with_capacity(seq_len);
-        for pos in 0..seq_len {
-            let k_head = kv_cache.key_at(pos, kv_h);
-            let mut dot = 0.0f32;
-            for d in 0..head_dim {
-                dot += q_head[d] * k_head[d];
-            }
-            scores.push(dot * scale);
-        }
-
-        softmax_f32_fast(&mut scores);
-
-        let out_offset = h * head_dim;
-        for d in 0..head_dim {
-            let mut weighted = 0.0f32;
-            for (pos, &score) in scores.iter().enumerate().take(seq_len) {
-                let v_head = kv_cache.value_at(pos, kv_h);
-                weighted += score * v_head[d];
-            }
-            if out_offset + d < attn_output.len() {
-                attn_output[out_offset + d] = weighted;
-            }
-        }
-    }
+    let attn_output = attend_cached(&q, kv_cache, seq_len, n_head, n_head_kv, head_dim);
 
     match metal {
         Some(mc) => mc.matvec_f32_offload(wo, &attn_output, n_embd, n_embd),
         None => matvec_f32_simd(wo, &attn_output, n_embd, n_embd),
     }
+}
+
+/// Attention of one query against the first `seq_len` cached positions.
+/// `q` holds `n_head` heads; returns the concatenated head outputs.
+///
+/// Reads each cached K and V row contiguously: the earlier loop walked every
+/// position once per output element, which made decode slow down sharply as
+/// the context grew.
+pub fn attend_cached(
+    q: &[f32],
+    kv_cache: &LayerKvCache,
+    seq_len: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let kv_group_size = (n_head / n_head_kv.max(1)).max(1);
+    let mut out = vec![0.0f32; n_head * head_dim];
+    let mut scores = vec![0.0f32; seq_len];
+    for h in 0..n_head {
+        let kv_h = (h / kv_group_size).min(n_head_kv.saturating_sub(1));
+        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+        for (pos, s) in scores.iter_mut().enumerate() {
+            let k = kv_cache.key_at(pos, kv_h);
+            *s = q_head.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+        }
+        softmax_f32_fast(&mut scores);
+        let o = &mut out[h * head_dim..(h + 1) * head_dim];
+        for (pos, &p) in scores.iter().enumerate() {
+            for (od, vd) in o.iter_mut().zip(kv_cache.value_at(pos, kv_h)) {
+                *od += p * vd;
+            }
+        }
+    }
+    out
 }
 
 /// Legacy single-token attention (no cache, kept for compatibility)

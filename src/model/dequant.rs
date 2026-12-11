@@ -48,9 +48,13 @@ pub fn dequantize_into(data: &[u8], dtype: GgmlType, out: &mut [f32]) -> Result<
         data.len(),
         n_blocks * size
     );
-    for (src, dst) in data.chunks_exact(size).zip(out.chunks_exact_mut(block)) {
-        decode(src, dst);
-    }
+    // Blocks are independent: large tensors are decoded on several threads.
+    crate::parallel::par_rows_by(out, block, n_elements * 4, |first, dst| {
+        let src = &data[first * size..];
+        for (src, dst) in src.chunks_exact(size).zip(dst.chunks_exact_mut(block)) {
+            decode(src, dst);
+        }
+    });
     Ok(())
 }
 

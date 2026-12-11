@@ -17,6 +17,10 @@ const THREADS_PER_BLOCK: u32 = 256;
 const ROWS_PER_BLOCK: usize = (THREADS_PER_BLOCK / 32) as usize;
 /// VRAM left free for activations, the display and other applications.
 const VRAM_RESERVE: usize = 1 << 30;
+/// Must match TOK_TILE in kernels.cu.
+const TOK_TILE: usize = 16;
+/// Prompt tokens per batched launch; bounds the activation buffers in VRAM.
+const TOKEN_CHUNK: usize = 256;
 
 static GLOBAL: OnceLock<Result<CudaGpu, String>> = OnceLock::new();
 
@@ -35,6 +39,8 @@ struct Inner {
     _module: Arc<CudaModule>,
     matvec: CudaFunction,
     gate_up: CudaFunction,
+    matmul: CudaFunction,
+    silu_mul: CudaFunction,
     cache: WeightCache<CudaSlice<u16>>,
     /// Tensors that overflow fp16; computed on the CPU so they are not
     /// re-converted on every call.
@@ -185,6 +191,96 @@ impl CudaGpu {
         })
     }
 
+    /// Batched projection for prefill: for each of `n_tok` token vectors in
+    /// `xs` (token-major, n_tok × in_dim), y_t = W × x_t. Returns token-major
+    /// n_tok × out_dim. `None` → compute on CPU.
+    pub fn matmul_f32(
+        &self,
+        w: &[f32],
+        xs: &[f32],
+        n_tok: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Vec<f32>> {
+        let n = out_dim.checked_mul(in_dim)?;
+        if n < MIN_GPU_ELEMENTS || n_tok == 0 || w.len() < n || xs.len() < n_tok * in_dim {
+            return None;
+        }
+        let w = &w[..n];
+        self.run(|g| {
+            let Some(kw) = g.resident(w)? else {
+                return Ok(None);
+            };
+            let mut y = Vec::with_capacity(n_tok * out_dim);
+            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                let nt = TOKEN_CHUNK.min(n_tok - t0);
+                let x_dev = g.stream.clone_htod(&xs[t0 * in_dim..(t0 + nt) * in_dim])?;
+                let mut y_dev = g.stream.alloc_zeros::<f32>(nt * out_dim)?;
+                g.launch_matmul(g.weight(&kw), &x_dev, &mut y_dev, out_dim, in_dim, nt)?;
+                y.extend(g.stream.clone_dtoh(&y_dev)?);
+            }
+            Ok(Some(y))
+        })
+    }
+
+    /// Batched SwiGLU FFN for prefill: `xs` is token-major n_tok × n_embd;
+    /// returns token-major n_tok × n_embd. The n_ff-wide intermediate stays
+    /// on the GPU. `None` → CPU.
+    pub fn feed_forward_batched_f32(
+        &self,
+        xs: &[f32],
+        n_tok: usize,
+        w_gate: &[f32],
+        w_up: &[f32],
+        w_down: &[f32],
+        n_embd: usize,
+    ) -> Option<Vec<f32>> {
+        if n_embd == 0 || n_tok == 0 || xs.len() < n_tok * n_embd {
+            return None;
+        }
+        let n_ff = w_gate.len() / n_embd;
+        let n = n_ff.checked_mul(n_embd)?;
+        if n < MIN_GPU_ELEMENTS || w_up.len() < n || w_down.len() < n {
+            return None;
+        }
+        let (wg, wu, wd) = (&w_gate[..n], &w_up[..n], &w_down[..n]);
+        self.run(|g| {
+            let (Some(kg), Some(ku), Some(kd)) =
+                (g.resident(wg)?, g.resident(wu)?, g.resident(wd)?)
+            else {
+                return Ok(None);
+            };
+            let mut y = Vec::with_capacity(n_tok * n_embd);
+            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                let nt = TOKEN_CHUNK.min(n_tok - t0);
+                let x_dev = g.stream.clone_htod(&xs[t0 * n_embd..(t0 + nt) * n_embd])?;
+                let mut gate = g.stream.alloc_zeros::<f32>(nt * n_ff)?;
+                let mut up = g.stream.alloc_zeros::<f32>(nt * n_ff)?;
+                let mut out = g.stream.alloc_zeros::<f32>(nt * n_embd)?;
+                g.launch_matmul(g.weight(&kg), &x_dev, &mut gate, n_ff, n_embd, nt)?;
+                g.launch_matmul(g.weight(&ku), &x_dev, &mut up, n_ff, n_embd, nt)?;
+                let len = (nt * n_ff) as i32;
+                let mut b = g.stream.launch_builder(&g.silu_mul);
+                b.arg(&mut gate).arg(&up).arg(&len);
+                let cfg = LaunchConfig {
+                    grid_dim: (
+                        (nt * n_ff).div_ceil(THREADS_PER_BLOCK as usize) as u32,
+                        1,
+                        1,
+                    ),
+                    block_dim: (THREADS_PER_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // SAFETY: argument types and order match `silu_mul`; both
+                // buffers hold `len` elements.
+                unsafe { b.launch(cfg) }?;
+                g.launch_matmul(g.weight(&kd), &gate, &mut out, n_embd, n_ff, nt)?;
+                y.extend(g.stream.clone_dtoh(&out)?);
+            }
+            Ok(Some(y))
+        })
+    }
+
     /// Lock the context, run `f`, and turn driver errors into a permanent CPU
     /// fallback (with one warning) instead of failing inference.
     fn run<T>(&self, f: impl FnOnce(&mut Inner) -> Result<Option<T>, DriverError>) -> Option<T> {
@@ -249,6 +345,37 @@ impl Inner {
         unsafe { b.launch(rows_cfg(out_dim)) }?;
         Ok(())
     }
+
+    fn launch_matmul(
+        &self,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> Result<(), DriverError> {
+        let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
+        let mut b = self.stream.launch_builder(&self.matmul);
+        b.arg(w).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
+        // SAFETY: argument types and order match `matmul_f16w`; w holds
+        // out_dim*in_dim elements, x n_tok*in_dim, y n_tok*out_dim.
+        unsafe { b.launch(matmul_cfg(out_dim, n_tok)) }?;
+        Ok(())
+    }
+}
+
+/// One warp per output row, `n_tok.div_ceil(TOK_TILE)` token tiles in y.
+fn matmul_cfg(rows: usize, n_tok: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (
+            rows.div_ceil(ROWS_PER_BLOCK) as u32,
+            n_tok.div_ceil(TOK_TILE) as u32,
+            1,
+        ),
+        block_dim: (THREADS_PER_BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 /// One warp per output row.
@@ -261,9 +388,24 @@ fn rows_cfg(rows: usize) -> LaunchConfig {
 }
 
 fn upload_f16(stream: &Arc<CudaStream>, w: &[f32]) -> Result<CudaSlice<u16>, UploadError> {
+    // Converting a large layer is a lot of scalar work without hardware F16C
+    // in the default x86-64 target, so it is spread across threads.
     let mut h = vec![half::f16::ZERO; w.len()];
-    h.convert_from_f32_slice(w);
-    if h.iter().any(|v| v.is_infinite()) && !w.iter().any(|v| v.is_infinite()) {
+    let overflow = std::sync::atomic::AtomicBool::new(false);
+    crate::parallel::par_rows(&mut h, w.len() * 8, |first, out| {
+        let src = &w[first..first + out.len()];
+        out.convert_from_f32_slice(src);
+        // An infinity that the input did not have means the value is out of
+        // fp16 range.
+        if out
+            .iter()
+            .zip(src)
+            .any(|(h, f)| h.is_infinite() && !f.is_infinite())
+        {
+            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    if overflow.into_inner() {
         return Err(UploadError::NotFp16);
     }
     stream
@@ -381,6 +523,8 @@ fn init_device() -> Result<CudaGpu, String> {
     };
     let matvec = load("matvec_f16w")?;
     let gate_up = load("swiglu_gate_up_f16w")?;
+    let matmul = load("matmul_f16w")?;
+    let silu_mul = load("silu_mul")?;
 
     let budget = env_usize("SSD_LLM_CUDA_VRAM_MB")
         .map(|mb| mb << 20)
@@ -398,6 +542,8 @@ fn init_device() -> Result<CudaGpu, String> {
             _module: module,
             matvec,
             gate_up,
+            matmul,
+            silu_mul,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
             failed: false,
@@ -626,6 +772,55 @@ mod tests {
             n_embd,
         );
         assert_close(&got, &want);
+    }
+
+    /// Token counts that are not a multiple of the 16-token tile, and both
+    /// the vectorized (in_dim % 8 == 0) and scalar kernel paths.
+    #[test]
+    fn test_cuda_matmul_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        for (out_dim, in_dim, n_tok) in [(256, 512, 37), (300, 500, 5), (256, 512, 1)] {
+            let w = data(out_dim * in_dim, 11);
+            let xs = data(n_tok * in_dim, 12);
+            let got = g
+                .matmul_f32(&w, &xs, n_tok, out_dim, in_dim)
+                .expect("ran on GPU");
+            let want =
+                crate::metal::compute::matmul_f32_cpu(&f16r(&w), &xs, n_tok, out_dim, in_dim);
+            assert_close(&got, &want);
+        }
+    }
+
+    #[test]
+    fn test_cuda_ffn_batched_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        let (n_embd, n_ff, n_tok) = (512, 1376, 20);
+        let (wg, wu, wd) = (
+            data(n_ff * n_embd, 7),
+            data(n_ff * n_embd, 8),
+            data(n_embd * n_ff, 9),
+        );
+        let xs = data(n_tok * n_embd, 10);
+        let got = g
+            .feed_forward_batched_f32(&xs, n_tok, &wg, &wu, &wd, n_embd)
+            .expect("ran on GPU");
+        let want = crate::metal::compute::feed_forward_batched_f32_cpu(
+            &xs,
+            n_tok,
+            &f16r(&wg),
+            &f16r(&wu),
+            &f16r(&wd),
+            n_embd,
+        );
+        // Outputs reach ~3000 here, so compare relative to their scale:
+        // GPU and CPU sum in different orders.
+        let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-5 * scale,
+                "mismatch at {i}: gpu={g} cpu={w}"
+            );
+        }
     }
 
     #[test]
