@@ -9,9 +9,47 @@ use metal::{
     Buffer, CommandQueue, ComputePipelineState, Device, Library, MTLResourceOptions, MTLSize,
 };
 
+use crate::model::gguf::GgmlType;
 #[cfg(target_os = "macos")]
 use tracing::info;
 use tracing::warn;
+
+/// GGUF tensor types with a Metal matvec kernel, and the kernel names.
+/// The kernels (`shaders/quant.metal`) mirror the decoders in `model::dequant`.
+pub const QUANT_KERNELS: &[(GgmlType, &str)] = &[
+    (GgmlType::F16, "matvec_f16"),
+    (GgmlType::BF16, "matvec_bf16"),
+    (GgmlType::Q4_0, "matvec_q4_0"),
+    (GgmlType::Q4_1, "matvec_q4_1"),
+    (GgmlType::Q5_0, "matvec_q5_0"),
+    (GgmlType::Q5_1, "matvec_q5_1"),
+    (GgmlType::Q8_0, "matvec_q8_0"),
+    (GgmlType::Q2K, "matvec_q2_k"),
+    (GgmlType::Q3K, "matvec_q3_k"),
+    (GgmlType::Q4K, "matvec_q4_k"),
+    (GgmlType::Q5K, "matvec_q5_k"),
+    (GgmlType::Q6K, "matvec_q6_k"),
+    (GgmlType::Q8K, "matvec_q8_k"),
+    (GgmlType::IQ4NL, "matvec_iq4_nl"),
+    (GgmlType::IQ4XS, "matvec_iq4_xs"),
+    (GgmlType::IQ2XXS, "matvec_iq2_xxs"),
+    (GgmlType::IQ2XS, "matvec_iq2_xs"),
+    (GgmlType::IQ2S, "matvec_iq2_s"),
+    (GgmlType::IQ3XXS, "matvec_iq3_xxs"),
+    (GgmlType::IQ3S, "matvec_iq3_s"),
+    (GgmlType::IQ1S, "matvec_iq1_s"),
+    (GgmlType::IQ1M, "matvec_iq1_m"),
+];
+
+/// Full Metal shader source: general kernels, IQ codebooks, quantized matvecs.
+pub fn shader_source() -> String {
+    [
+        include_str!("shaders/kernels.metal"),
+        include_str!("shaders/iq_tables.metal"),
+        include_str!("shaders/quant.metal"),
+    ]
+    .join("\n")
+}
 
 /// Minimum elements to justify GPU dispatch overhead
 const MIN_GPU_ELEMENTS: usize = 4096;
@@ -30,22 +68,8 @@ pub struct MetalGpu {
 #[cfg(target_os = "macos")]
 struct GpuPipelines {
     matvec_f32: ComputePipelineState,
-    matvec_q4_0: ComputePipelineState,
-    matvec_q3_k: ComputePipelineState,
-    matvec_q4_k: ComputePipelineState,
-    matvec_q5_k: ComputePipelineState,
-    matvec_q6_k: ComputePipelineState,
-    matvec_q2_k: ComputePipelineState,
-    matvec_q8_k: ComputePipelineState,
-    matvec_q8_0: ComputePipelineState,
-    matvec_iq4_nl: ComputePipelineState,
-    matvec_iq4_xs: ComputePipelineState,
-    matvec_iq3_xxs: ComputePipelineState,
-    matvec_iq3_s: ComputePipelineState,
-    matvec_iq2_xxs: ComputePipelineState,
-    matvec_iq2_xs: ComputePipelineState,
-    matvec_bf16: ComputePipelineState,
-    matvec_f16: ComputePipelineState,
+    /// One kernel per GGUF tensor type, see `QUANT_KERNELS`.
+    quant: Vec<(GgmlType, ComputePipelineState)>,
     rmsnorm_sumsq: ComputePipelineState,
     rmsnorm_normalize: ComputePipelineState,
     softmax_exp: ComputePipelineState,
@@ -71,6 +95,12 @@ unsafe impl Send for MetalGpu {}
 unsafe impl Sync for MetalGpu {}
 
 impl MetalGpu {
+    /// Process-wide GPU context, created (and its shaders compiled) once.
+    pub fn shared() -> Option<&'static MetalGpu> {
+        static SHARED: std::sync::OnceLock<Option<MetalGpu>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::new).as_ref()
+    }
+
     /// Create a new Metal GPU context with compiled shader pipelines
     pub fn new() -> Option<Self> {
         #[cfg(target_os = "macos")]
@@ -81,9 +111,8 @@ impl MetalGpu {
             let queue = device.new_command_queue();
 
             // Compile shaders
-            let shader_src = include_str!("shaders/kernels.metal");
             let library = device
-                .new_library_with_source(shader_src, &metal::CompileOptions::new())
+                .new_library_with_source(&shader_source(), &metal::CompileOptions::new())
                 .map_err(|e| {
                     warn!("Failed to compile Metal shaders: {}", e);
                     e
@@ -117,22 +146,10 @@ impl MetalGpu {
 
         Some(GpuPipelines {
             matvec_f32: make_pipeline("matvec_f32")?,
-            matvec_q4_0: make_pipeline("matvec_q4_0")?,
-            matvec_q3_k: make_pipeline("matvec_q3_k")?,
-            matvec_q4_k: make_pipeline("matvec_q4_k")?,
-            matvec_q5_k: make_pipeline("matvec_q5_k")?,
-            matvec_q6_k: make_pipeline("matvec_q6_k")?,
-            matvec_q8_0: make_pipeline("matvec_q8_0")?,
-            matvec_q2_k: make_pipeline("matvec_q2_k")?,
-            matvec_q8_k: make_pipeline("matvec_q8_k")?,
-            matvec_iq4_nl: make_pipeline("matvec_iq4_nl")?,
-            matvec_iq4_xs: make_pipeline("matvec_iq4_xs")?,
-            matvec_iq3_xxs: make_pipeline("matvec_iq3_xxs")?,
-            matvec_iq3_s: make_pipeline("matvec_iq3_s")?,
-            matvec_iq2_xxs: make_pipeline("matvec_iq2_xxs")?,
-            matvec_iq2_xs: make_pipeline("matvec_iq2_xs")?,
-            matvec_bf16: make_pipeline("matvec_bf16")?,
-            matvec_f16: make_pipeline("matvec_f16")?,
+            quant: QUANT_KERNELS
+                .iter()
+                .map(|&(t, name)| Some((t, make_pipeline(name)?)))
+                .collect::<Option<Vec<_>>>()?,
             rmsnorm_sumsq: make_pipeline("rmsnorm_sumsq")?,
             rmsnorm_normalize: make_pipeline("rmsnorm_normalize")?,
             softmax_exp: make_pipeline("softmax_exp")?,
@@ -393,100 +410,25 @@ impl MetalGpu {
         x.copy_from_slice(&result);
     }
 
-    /// GPU quantized matvec dispatch for Q4_0
+    /// Quantized matvec on the GPU for any type in `QUANT_KERNELS`.
+    /// `None` if the type has no kernel or the buffers are too small.
     #[cfg(target_os = "macos")]
-    pub fn matvec_q4_0(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q4_0, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q3_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q3_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q3_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q4_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q4_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q4_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q5_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q5_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q5_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q6_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q6_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q6_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q8_0
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q8_0(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q8_0, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q2_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q2_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q2_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for Q8_K
-    #[cfg(target_os = "macos")]
-    pub fn matvec_q8_k(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_q8_k, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ4_NL
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq4_nl(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq4_nl, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ4_XS
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq4_xs(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq4_xs, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ3_XXS
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq3_xxs(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq3_xxs, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ3_S
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq3_s(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq3_s, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ2_XXS
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq2_xxs(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq2_xxs, w, x, out_dim, in_dim)
-    }
-
-    /// GPU quantized matvec dispatch for IQ2_XS
-    #[cfg(target_os = "macos")]
-    pub fn matvec_iq2_xs(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_iq2_xs, w, x, out_dim, in_dim)
-    }
-
-    /// GPU matvec dispatch for BF16 (brain float 16)
-    #[cfg(target_os = "macos")]
-    pub fn matvec_bf16(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_bf16, w, x, out_dim, in_dim)
-    }
-
-    /// GPU matvec dispatch for F16 (IEEE 754 half)
-    #[cfg(target_os = "macos")]
-    pub fn matvec_f16(&self, w: &[u8], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
-        self.dispatch_quantized_matvec(&self.pipelines.matvec_f16, w, x, out_dim, in_dim)
+    pub fn matvec_quantized(
+        &self,
+        dtype: GgmlType,
+        w: &[u8],
+        x: &[f32],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Option<Vec<f32>> {
+        let (_, pipeline) = self.pipelines.quant.iter().find(|(t, _)| *t == dtype)?;
+        if !in_dim.is_multiple_of(dtype.block_size())
+            || w.len() < out_dim * crate::model::dequant::row_bytes(dtype, in_dim)
+            || x.len() < in_dim
+        {
+            return None;
+        }
+        Some(self.dispatch_quantized_matvec(pipeline, w, x, out_dim, in_dim))
     }
 
     /// Generic dispatch for quantized matvec kernels

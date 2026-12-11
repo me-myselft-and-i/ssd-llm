@@ -162,7 +162,10 @@ pub fn multi_head_attention_gpu(
         }
     }
 
-    matvec_f32_simd(wo, &attn_output, n_embd, n_embd)
+    match metal {
+        Some(mc) => mc.matvec_f32_offload(wo, &attn_output, n_embd, n_embd),
+        None => matvec_f32_simd(wo, &attn_output, n_embd, n_embd),
+    }
 }
 
 /// GPU-accelerated multi-head attention with fused QKV + RoPE.
@@ -236,7 +239,10 @@ pub fn multi_head_attention_fused_rope(
         }
     }
 
-    matvec_f32_simd(wo, &attn_output, n_embd, n_embd)
+    match metal {
+        Some(mc) => mc.matvec_f32_offload(wo, &attn_output, n_embd, n_embd),
+        None => matvec_f32_simd(wo, &attn_output, n_embd, n_embd),
+    }
 }
 
 /// Legacy single-token attention (no cache, kept for compatibility)

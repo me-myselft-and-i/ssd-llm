@@ -184,22 +184,12 @@ impl BatchScheduler {
                 continue;
             }
 
-            // Load embeddings and do batch prefill
-            let embeddings = streamer
-                .load_named_tensor_f32(gguf, "token_embd.weight")
-                .ok();
-            let mut token_embeddings: Vec<Vec<f32>> = Vec::with_capacity(req.prompt_tokens.len());
-            for &token_id in &req.prompt_tokens {
-                let mut emb = vec![0.0f32; n_embd];
-                if let Some(ref emb_data) = embeddings {
-                    let s = token_id as usize * n_embd;
-                    let e = s + n_embd;
-                    if e <= emb_data.len() {
-                        emb = emb_data[s..e].to_vec();
-                    }
-                }
-                token_embeddings.push(emb);
-            }
+            // Embedding rows (read from the mmap one token at a time), then batch prefill
+            let token_embeddings: Vec<Vec<f32>> = req
+                .prompt_tokens
+                .iter()
+                .map(|&t| transformer::embed_token(gguf, streamer, t, n_embd))
+                .collect();
 
             req.hidden_state = transformer::batch_prefill(
                 gguf,
@@ -308,38 +298,19 @@ impl BatchScheduler {
             }
 
             // Sample next token for each decoding request
+            let head = crate::inference::output_head::OutputHead::streaming(
+                gguf, streamer, vocab_size, n_embd,
+            );
             for &idx in &decoding_ids {
                 let req = &mut self.active[idx];
                 let sampler =
                     Sampler::new(req.config.temperature, req.config.top_k, req.config.top_p);
 
-                // Final norm + project to vocab
-                let mut final_hidden = req.hidden_state.clone();
-                if let Ok(norm_w) = streamer.load_named_tensor_f32(gguf, "output_norm.weight") {
-                    crate::metal::compute::rmsnorm_f32_fast(&mut final_hidden, &norm_w, 1e-5);
-                }
-
-                let logits = if let Ok(output_weight) =
-                    streamer.load_named_tensor_f32(gguf, "output.weight")
-                {
-                    crate::metal::compute::matvec_f32_simd(
-                        &output_weight,
-                        &final_hidden,
-                        vocab_size,
-                        n_embd,
-                    )
-                } else if let Ok(embd_weight) =
-                    streamer.load_named_tensor_f32(gguf, "token_embd.weight")
-                {
-                    crate::metal::compute::matvec_f32_simd(
-                        &embd_weight,
-                        &final_hidden,
-                        vocab_size,
-                        n_embd,
-                    )
-                } else {
-                    vec![0.0f32; vocab_size]
-                };
+                // Final norm + project to vocab (weights read from the mmap)
+                let logits = head.logits(
+                    &req.hidden_state,
+                    crate::metal::compute::MetalCompute::shared(),
+                );
 
                 let token_id = sampler.sample(&logits);
 
@@ -353,15 +324,9 @@ impl BatchScheduler {
                     req.position += 1;
 
                     // Embed new token for next step
-                    if let Ok(embeddings) =
-                        streamer.load_named_tensor_f32(gguf, "token_embd.weight")
-                    {
-                        let s = token_id as usize * n_embd;
-                        let e = s + n_embd;
-                        if e <= embeddings.len() {
-                            req.hidden_state = embeddings[s..e].to_vec();
-                        }
-                    }
+                    req.hidden_state = crate::inference::transformer::embed_token(
+                        gguf, streamer, token_id, n_embd,
+                    );
                 }
             }
         }

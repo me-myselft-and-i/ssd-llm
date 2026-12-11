@@ -48,7 +48,7 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
-    fn from_u32(v: u32) -> Self {
+    pub(crate) fn from_u32(v: u32) -> Self {
         match v {
             0 => Self::F32,
             1 => Self::F16,
@@ -100,6 +100,7 @@ impl GgmlType {
             Self::IQ2XXS => 256,
             Self::IQ2XS => 256,
             Self::IQ2S => 256,
+            Self::IQ1S | Self::IQ1M => 256,
             _ => 32, // sensible default
         }
     }
@@ -117,18 +118,20 @@ impl GgmlType {
             Self::Q8_0 => 34,             // 2 + 32
             Self::Q8_1 => 40,             // 4 + 4 + 32
             Self::Q2K => 2 + 2 + 16 + 64, // f16 d + f16 dmin + 16B scales + 64B qs = 84
-            Self::Q3K => 256 / 8 * 3 + 256 / 4 + 12 + 2,
+            Self::Q3K => 256 / 8 + 256 / 4 + 12 + 2,
             Self::Q4K => 2 + 2 + 12 + 256 / 2,
             Self::Q5K => 2 + 2 + 12 + 256 / 8 + 256 / 2,
             Self::Q6K => 256 / 2 + 256 / 4 + 256 / 16 + 2,
             Self::Q8K => 4 + 256 + 16 * 2, // f32 d + 256B qs + 16×i16 bsums = 292
             Self::IQ4NL => 2 + 16,         // f16 d + 16B qs (4-bit indices into non-linear LUT)
-            Self::IQ4XS => 2 + 2 + 128 + 16, // f16 d + u16 scales_h + 128B qs + 8×u16 scales_l = 148
+            Self::IQ4XS => 2 + 2 + 4 + 128, // f16 d + u16 scales_h + 4B scales_l + 128B qs = 136
             Self::IQ3XXS => 2 + 3 * 256 / 8, // f16 d + 96B qs (64B grid indices + 32B scales_and_signs) = 98
             Self::IQ3S => 2 + 64 + 8 + 32 + 4, // f16 d + qs[64] + qh[8] + signs[32] + scales[4] = 110
             Self::IQ2XXS => 2 + 256 / 8 * 2,   // f16 d + uint16_t qs[32] = 66
             Self::IQ2XS => 2 + 256 / 8 * 2 + 256 / 32, // f16 d + uint16_t qs[32] + uint8_t scales[8] = 74
             Self::IQ2S => 2 + 256 / 4 + 256 / 32 + 256 / 32, // f16 d + qs[64] + qh[8] + scales[8] = 82
+            Self::IQ1S => 2 + 256 / 8 + 256 / 16,
+            Self::IQ1M => 256 / 8 + 256 / 16 + 256 / 32,
             Self::I64 | Self::F64 => 8,
             _ => 2, // fallback
         }

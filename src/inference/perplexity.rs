@@ -180,23 +180,11 @@ pub fn evaluate_perplexity(
         // Fresh KV cache for each chunk
         let mut kv_cache = KvCache::new(n_layers as usize, n_head_kv, head_dim, ctx_size);
 
-        // Load embeddings for the chunk
-        let embeddings_data = streamer
-            .load_named_tensor_f32(gguf, "token_embd.weight")
-            .ok();
-
-        let mut token_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunk_len);
-        for &token_id in chunk_tokens {
-            let mut emb = vec![0.0f32; n_embd];
-            if let Some(ref emb_data) = embeddings_data {
-                let s = token_id as usize * n_embd;
-                let e = s + n_embd;
-                if e <= emb_data.len() {
-                    emb = emb_data[s..e].to_vec();
-                }
-            }
-            token_embeddings.push(emb);
-        }
+        // Embedding rows for the chunk, read from the mmap one token at a time
+        let token_embeddings: Vec<Vec<f32>> = chunk_tokens
+            .iter()
+            .map(|&t| crate::inference::transformer::embed_token(gguf, streamer, t, n_embd))
+            .collect();
 
         // Batch prefill: get hidden states for ALL positions in the chunk.
         // We need to modify batch_prefill to return all hidden states, not just the last one.

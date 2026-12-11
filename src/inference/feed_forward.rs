@@ -66,8 +66,17 @@ pub fn feed_forward_gpu(
     // Suppress unused variable warning on non-macOS
     #[cfg(not(target_os = "macos"))]
     let _ = gpu;
-    #[cfg(not(target_os = "macos"))]
-    let _ = n_ff;
+
+    // Discrete NVIDIA GPU (Windows/Linux): gate+up+SiLU fused, then down_proj,
+    // with the weights kept resident in VRAM. Declines (→ CPU) when the
+    // weights don't fit in the VRAM budget.
+    if n_ff >= MIN_GPU_FF_ELEMENTS {
+        if let Some(cuda) = crate::cuda::CudaGpu::global() {
+            if let Some(out) = cuda.feed_forward_f32(x, w_gate, w_up, w_down, n_embd) {
+                return out;
+            }
+        }
+    }
 
     feed_forward(x, w_gate, w_up, w_down, n_embd)
 }

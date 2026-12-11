@@ -37,3 +37,26 @@ jobs:
         # paths are compiled out via #[cfg(target_os = "macos")], so the suite
         # is CPU-only there.
       - run: cargo test
+        env:
+          # The macOS runners have a Metal GPU: make the Metal kernel tests
+          # fail instead of skipping if it ever goes missing.
+          SSD_LLM_REQUIRE_METAL: ${{ matrix.os == 'macos-latest' && '1' || '' }}
+
+  cuda-check:
+    # No GPU on hosted runners: this checks that the CUDA backend compiles
+    # and lints cleanly (the driver/NVRTC are loaded at runtime, so no CUDA
+    # Toolkit is needed), and runs the tests with the backend's CPU fallback.
+    name: Clippy + Test with CUDA feature (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --features cuda -- -D warnings
+      - run: cargo test --features cuda

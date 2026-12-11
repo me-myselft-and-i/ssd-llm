@@ -8,6 +8,7 @@
 mod api;
 mod benchmark;
 mod config;
+mod cuda;
 mod inference;
 mod metal;
 mod model;
@@ -365,8 +366,13 @@ fn main() -> Result<()> {
         } else {
             println!("✓ Metal GPU available (CPU SIMD fallback)");
         }
-    } else {
+    } else if let Some(cuda) = cuda::CudaGpu::global() {
+        println!("✓ CUDA GPU acceleration active: {}", cuda.description());
+    } else if cfg!(target_os = "macos") {
         println!("⚠ Metal not available, using CPU only");
+    } else {
+        let reason = cuda::CudaGpu::init_error().unwrap_or_default();
+        println!("⚠ No GPU backend available ({reason}), using CPU only");
     }
 
     match cli.command {

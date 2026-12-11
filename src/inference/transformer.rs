@@ -5,6 +5,7 @@ use crate::inference::feed_forward::{feed_forward, feed_forward_gpu};
 use crate::inference::kv_cache::KvCache;
 use crate::inference::lora::LoraManager;
 use crate::inference::moe::{self, ExpertWeights, MoeConfig};
+use crate::inference::output_head::OutputHead;
 use crate::inference::sampler::{MirostatMode, Sampler};
 use crate::inference::tokenizer::SimpleTokenizer;
 use crate::metal::compute::MetalCompute;
@@ -171,8 +172,9 @@ pub fn batch_prefill_lora(
     }
 
     // Initialize Metal compute once for the entire prefill
-    let metal_compute = MetalCompute::new();
-    let metal_gpu = MetalGpu::new();
+    // Shared: creating these per call recompiled shaders for every token on macOS.
+    let metal_compute = MetalCompute::shared();
+    let metal_gpu = MetalGpu::shared();
 
     // Initialize hidden states from embeddings
     let mut hidden_states: Vec<Vec<f32>> = token_embeddings.to_vec();
@@ -222,13 +224,13 @@ pub fn batch_prefill_lora(
                     head_dim,
                     position,
                     kv_layer,
-                    metal_compute.as_ref(),
+                    metal_compute,
                     DEFAULT_ROPE_THETA,
                 );
                 // Fused: residual add + FFN RMSNorm
                 let ffn_norm_w = find_tensor_in_layer(cached, "ffn_norm.weight", layer_idx);
                 if let Some(norm_w) = ffn_norm_w {
-                    let ffn_input = if let Some(ref mc) = metal_compute {
+                    let ffn_input = if let Some(mc) = metal_compute {
                         mc.fused_post_attn_norm_f32(hidden_state, &attn_output, norm_w, 1e-5)
                     } else {
                         crate::metal::compute::fused_post_attn_norm_f32_cpu(
@@ -245,7 +247,7 @@ pub fn batch_prefill_lora(
                         layer_idx,
                         moe_config.as_ref(),
                         n_embd,
-                        metal_gpu.as_ref(),
+                        metal_gpu,
                     ) {
                         for (h, f) in hidden_state.iter_mut().zip(ffn_output.iter()) {
                             *h += f;
@@ -262,7 +264,7 @@ pub fn batch_prefill_lora(
                         layer_idx,
                         moe_config.as_ref(),
                         n_embd,
-                        metal_gpu.as_ref(),
+                        metal_gpu,
                     ) {
                         for (h, f) in hidden_state.iter_mut().zip(ffn_output.iter()) {
                             *h += f;
@@ -329,8 +331,9 @@ fn forward_pass(
     let moe_config = detect_moe_config(gguf);
 
     // Initialize Metal compute once for the entire forward pass
-    let metal_compute = MetalCompute::new();
-    let metal_gpu = MetalGpu::new();
+    // Shared: creating these per call recompiled shaders for every token on macOS.
+    let metal_compute = MetalCompute::shared();
+    let metal_gpu = MetalGpu::shared();
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
@@ -372,13 +375,13 @@ fn forward_pass(
                 head_dim,
                 position,
                 kv_layer,
-                metal_compute.as_ref(),
+                metal_compute,
                 DEFAULT_ROPE_THETA,
             );
             // Fused: residual add + FFN RMSNorm (eliminates clone + separate norm)
             let ffn_norm_w = find_tensor_in_layer(cached, "ffn_norm.weight", layer_idx);
             if let Some(norm_w) = ffn_norm_w {
-                let ffn_input = if let Some(ref mc) = metal_compute {
+                let ffn_input = if let Some(mc) = metal_compute {
                     mc.fused_post_attn_norm_f32(hidden_state, &attn_output, norm_w, 1e-5)
                 } else {
                     crate::metal::compute::fused_post_attn_norm_f32_cpu(
@@ -396,7 +399,7 @@ fn forward_pass(
                     layer_idx,
                     moe_config.as_ref(),
                     n_embd,
-                    metal_gpu.as_ref(),
+                    metal_gpu,
                 ) {
                     for (h, f) in hidden_state.iter_mut().zip(ffn_output.iter()) {
                         *h += f;
@@ -414,7 +417,7 @@ fn forward_pass(
                     layer_idx,
                     moe_config.as_ref(),
                     n_embd,
-                    metal_gpu.as_ref(),
+                    metal_gpu,
                 ) {
                     for (h, f) in hidden_state.iter_mut().zip(ffn_output.iter()) {
                         *h += f;
@@ -671,21 +674,11 @@ pub fn generate(
 
     // Batch prefill: load embeddings once, process layer-by-layer across all tokens
     {
-        let embeddings = streamer
-            .load_named_tensor_f32(gguf, "token_embd.weight")
-            .ok();
-        let mut token_embeddings: Vec<Vec<f32>> = Vec::with_capacity(prompt_len);
-        for &token_id in &tokens {
-            let mut emb = vec![0.0f32; n_embd];
-            if let Some(ref emb_data) = embeddings {
-                let start_idx = token_id as usize * n_embd;
-                let end_idx = start_idx + n_embd;
-                if end_idx <= emb_data.len() {
-                    emb = emb_data[start_idx..end_idx].to_vec();
-                }
-            }
-            token_embeddings.push(emb);
-        }
+        // One row per prompt token instead of dequantizing the whole table.
+        let token_embeddings: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| embed_token(gguf, streamer, t, n_embd))
+            .collect();
 
         hidden_state = batch_prefill(
             gguf,
@@ -706,7 +699,8 @@ pub fn generate(
         prompt_len as f64 / prefill_time.as_secs_f64()
     );
 
-    // Generation phase (decode)
+    // Generation phase (decode). The output head is loaded once, not per token.
+    let head = OutputHead::load(gguf, streamer, vocab_size, n_embd);
     let decode_start = Instant::now();
     for pos in tokens.len()..tokens.len() + config.max_tokens {
         if kv_cache.is_full() {
@@ -714,50 +708,7 @@ pub fn generate(
             break;
         }
 
-        // Fused RMSNorm + output projection (v1.34: single GPU dispatch)
-        let mut logits = {
-            let norm_w = streamer
-                .load_named_tensor_f32(gguf, "output_norm.weight")
-                .ok();
-            let out_w = streamer
-                .load_named_tensor_f32(gguf, "output.weight")
-                .ok()
-                .or_else(|| {
-                    streamer
-                        .load_named_tensor_f32(gguf, "token_embd.weight")
-                        .ok()
-                });
-
-            match (norm_w.as_ref(), out_w.as_ref()) {
-                (Some(nw), Some(ow)) => {
-                    // Use fused RMSNorm + linear projection (GPU-accelerated when available)
-                    let mc = crate::metal::compute::MetalCompute::new();
-                    if let Some(ref compute) = mc {
-                        compute.fused_rmsnorm_linear_f32(&hidden_state, nw, ow, vocab_size, n_embd)
-                    } else {
-                        crate::metal::compute::fused_rmsnorm_linear_f32_cpu(
-                            &hidden_state,
-                            nw,
-                            ow,
-                            vocab_size,
-                            n_embd,
-                        )
-                    }
-                }
-                _ => {
-                    // Fallback: separate norm + projection
-                    let mut final_hidden = hidden_state.clone();
-                    if let Some(nw) = norm_w.as_ref() {
-                        rms_norm(&mut final_hidden, nw);
-                    }
-                    if let Some(ow) = out_w.as_ref() {
-                        matmul_1d(&final_hidden, ow, vocab_size)
-                    } else {
-                        vec![0.0f32; vocab_size]
-                    }
-                }
-            }
-        };
+        let mut logits = head.logits(&hidden_state, MetalCompute::shared());
 
         // Apply grammar constraints to logits
         if let Some(ref acceptor) = grammar_state {
@@ -781,12 +732,11 @@ pub fn generate(
             acceptor.accept_str(&token_str);
         }
 
-        // Embed new token and forward
-        if let Ok(embeddings) = streamer.load_named_tensor_f32(gguf, "token_embd.weight") {
-            let embd_start = token_id as usize * n_embd;
-            let embd_end = embd_start + n_embd;
-            if embd_end <= embeddings.len() {
-                hidden_state = embeddings[embd_start..embd_end].to_vec();
+        // Embed new token (one row, not the whole table) and forward
+        if let Ok(row) = streamer.load_tensor_row_f32(gguf, "token_embd.weight", token_id as usize)
+        {
+            if row.len() == n_embd {
+                hidden_state = row;
             }
         }
 
@@ -829,6 +779,22 @@ pub fn generate(
     })
 }
 
+/// Embedding of one token: a single dequantized row of `token_embd.weight`
+/// (zeros if the token is out of range or the table is missing).
+/// Embedding row for `token`, read from the mmap (zeros if unavailable).
+pub(crate) fn embed_token(
+    gguf: &GgufFile,
+    streamer: &SsdStreamer,
+    token: u32,
+    n_embd: usize,
+) -> Vec<f32> {
+    streamer
+        .load_tensor_row_f32(gguf, "token_embd.weight", token as usize)
+        .ok()
+        .filter(|row| row.len() == n_embd)
+        .unwrap_or_else(|| vec![0.0; n_embd])
+}
+
 /// Matrix-vector multiplication: hidden_state (n_embd) × weight (vocab_size × n_embd) → logits (vocab_size)
 fn matmul_1d(x: &[f32], weight: &[f32], output_dim: usize) -> Vec<f32> {
     crate::metal::compute::matvec_f32_simd(weight, x, output_dim, x.len())
@@ -847,6 +813,8 @@ pub struct StreamingGenerator<'a> {
     position: usize,
     remaining: usize,
     done: bool,
+    /// Loaded on the first token, then reused.
+    head: Option<OutputHead<'a>>,
 }
 
 impl<'a> StreamingGenerator<'a> {
@@ -864,56 +832,10 @@ impl<'a> StreamingGenerator<'a> {
         let n_embd = self.gguf.n_embd() as usize;
         let vocab_size = self.gguf.vocab_size() as usize;
 
-        // Fused RMSNorm + output projection (v1.34)
-        let logits = {
-            let norm_w = self
-                .streamer
-                .load_named_tensor_f32(self.gguf, "output_norm.weight")
-                .ok();
-            let out_w = self
-                .streamer
-                .load_named_tensor_f32(self.gguf, "output.weight")
-                .ok()
-                .or_else(|| {
-                    self.streamer
-                        .load_named_tensor_f32(self.gguf, "token_embd.weight")
-                        .ok()
-                });
-
-            match (norm_w.as_ref(), out_w.as_ref()) {
-                (Some(nw), Some(ow)) => {
-                    let mc = crate::metal::compute::MetalCompute::new();
-                    if let Some(ref compute) = mc {
-                        compute.fused_rmsnorm_linear_f32(
-                            &self.hidden_state,
-                            nw,
-                            ow,
-                            vocab_size,
-                            n_embd,
-                        )
-                    } else {
-                        crate::metal::compute::fused_rmsnorm_linear_f32_cpu(
-                            &self.hidden_state,
-                            nw,
-                            ow,
-                            vocab_size,
-                            n_embd,
-                        )
-                    }
-                }
-                _ => {
-                    let mut final_hidden = self.hidden_state.clone();
-                    if let Some(nw) = norm_w.as_ref() {
-                        rms_norm(&mut final_hidden, nw);
-                    }
-                    if let Some(ow) = out_w.as_ref() {
-                        matmul_1d(&final_hidden, ow, vocab_size)
-                    } else {
-                        vec![0.0f32; vocab_size]
-                    }
-                }
-            }
-        };
+        let head = self
+            .head
+            .get_or_insert_with(|| OutputHead::load(self.gguf, self.streamer, vocab_size, n_embd));
+        let logits = head.logits(&self.hidden_state, MetalCompute::shared());
 
         let token_id = self.sampler.sample(&logits);
 
@@ -924,15 +846,13 @@ impl<'a> StreamingGenerator<'a> {
 
         let token_text = self.tokenizer.decode_token(token_id);
 
-        // Embed new token and forward
-        if let Ok(embeddings) = self
-            .streamer
-            .load_named_tensor_f32(self.gguf, "token_embd.weight")
+        // Embed new token (one row, not the whole table) and forward
+        if let Ok(row) =
+            self.streamer
+                .load_tensor_row_f32(self.gguf, "token_embd.weight", token_id as usize)
         {
-            let embd_start = token_id as usize * n_embd;
-            let embd_end = embd_start + n_embd;
-            if embd_end <= embeddings.len() {
-                self.hidden_state = embeddings[embd_start..embd_end].to_vec();
+            if row.len() == n_embd {
+                self.hidden_state = row;
             }
         }
 
@@ -1067,21 +987,11 @@ pub fn generate_streaming<'a>(
 
     // Batch prefill — load embedding tensor once, layer-major traversal
     {
-        let embeddings = streamer
-            .load_named_tensor_f32(gguf, "token_embd.weight")
-            .ok();
-        let mut token_embeddings: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
-        for &token_id in &tokens {
-            let mut emb = vec![0.0f32; n_embd];
-            if let Some(ref emb_data) = embeddings {
-                let s = token_id as usize * n_embd;
-                let e = s + n_embd;
-                if e <= emb_data.len() {
-                    emb = emb_data[s..e].to_vec();
-                }
-            }
-            token_embeddings.push(emb);
-        }
+        // One row per prompt token instead of dequantizing the whole table.
+        let token_embeddings: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| embed_token(gguf, streamer, t, n_embd))
+            .collect();
 
         hidden_state = batch_prefill(
             gguf,
@@ -1106,6 +1016,7 @@ pub fn generate_streaming<'a>(
         position: tokens.len(),
         remaining: config.max_tokens,
         done: false,
+        head: None,
     })
 }
 
