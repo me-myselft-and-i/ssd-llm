@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Performance
+
+- **Batched prefill without Metal (CUDA and CPU).** Prefill used to run every prompt token through all seven projections of every layer one at a time, re-reading each weight per token. Each layer now processes the whole prompt at once (`prefill_layer_batched`): Q/K/V, output and FFN projections are batched matrix products, new CUDA kernels `matmul_f16w` and `silu_mul` read each weight once per 16 tokens, and on the CPU each weight row is reused for every token while it is in L1 cache. Causal attention for the prompt tokens runs in parallel. Metal (macOS) and MoE models keep the per-token path.
+- **Faster attention over long contexts.** Attention read the cached V vectors with a stride, one position at a time for every output element. `attend_cached` reads each K/V row contiguously, which speeds up decode after a long prompt as well.
+- **Layer loading and GPU upload use all cores.** Dequantization and the f32 → fp16 conversion for VRAM were single-threaded. Both now split work across threads (`src/parallel.rs`, shared with the CPU matvecs).
+- TinyLlama 1.1B on an RTX 5070 Laptop: a 263-token prompt prefills in about 5 s instead of 22.5 s, an 11-token prompt in 3.2 s instead of 7.2 s (mostly one-time weight loading and upload), and decode after the long prompt went from 9 to 15 tok/s. Output is unchanged.
+
 ### Added
 
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on both macOS and Linux runners. On macOS, `SSD_LLM_REQUIRE_METAL=1` makes the Metal kernel tests fail instead of skipping when no GPU is found.

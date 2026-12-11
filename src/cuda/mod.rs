@@ -64,6 +64,27 @@ mod stub {
         ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
             None
         }
+        pub fn matmul_f32(
+            &self,
+            _: &[f32],
+            _: &[f32],
+            _: usize,
+            _: usize,
+            _: usize,
+        ) -> Option<Vec<f32>> {
+            None
+        }
+        pub fn feed_forward_batched_f32(
+            &self,
+            _: &[f32],
+            _: usize,
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: usize,
+        ) -> Option<Vec<f32>> {
+            None
+        }
         pub fn feed_forward_f32(
             &self,
             _: &[f32],

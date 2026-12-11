@@ -16,7 +16,7 @@ use crate::ssd::prefetch::{PrefetchStrategy, Prefetcher};
 use crate::ssd::streamer::SsdStreamer;
 use anyhow::{bail, Result};
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Default RoPE theta base for standard LLaMA-family models
 const DEFAULT_ROPE_THETA: f32 = 10000.0;
@@ -178,12 +178,15 @@ pub fn batch_prefill_lora(
 
     // Initialize hidden states from embeddings
     let mut hidden_states: Vec<Vec<f32>> = token_embeddings.to_vec();
+    let prefill_start = std::time::Instant::now();
+    let mut load_time = std::time::Duration::ZERO;
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
 
         // Load layer once
+        let load_start = std::time::Instant::now();
         if layer_cache.get(layer_idx).is_none() {
             let mut layer = streamer.load_layer(gguf, layer_idx)?;
             // Apply LoRA adapters to layer weights before caching
@@ -193,7 +196,28 @@ pub fn batch_prefill_lora(
             layer_cache.insert(layer_idx, layer);
         }
 
+        load_time += load_start.elapsed();
         let cached = layer_cache.get(layer_idx).unwrap();
+
+        // Without Metal, run the whole prompt through this layer as a batch:
+        // each weight is read once per batch instead of once per token.
+        if metal_gpu.is_none()
+            && moe_config.is_none()
+            && prefill_layer_batched(
+                cached,
+                layer_idx,
+                &mut hidden_states,
+                kv_cache.layer_mut(layer_idx as usize),
+                start_position,
+                n_head,
+                n_head_kv,
+                head_dim,
+                metal_compute,
+            )
+        {
+            prefetcher.on_layer_done(layer_idx, streamer, gguf);
+            continue;
+        }
 
         // Process ALL tokens through this layer before moving to the next
         for (t, hidden_state) in hidden_states.iter_mut().enumerate().take(n_tokens) {
@@ -278,8 +302,157 @@ pub fn batch_prefill_lora(
         prefetcher.on_layer_done(layer_idx, streamer, gguf);
     }
 
+    debug!(
+        "Prefill: {} tokens, {:.0} ms loading layers, {:.0} ms compute",
+        n_tokens,
+        load_time.as_secs_f64() * 1e3,
+        (prefill_start.elapsed() - load_time).as_secs_f64() * 1e3
+    );
+
     // Return the last token's hidden state (needed for generation)
     Ok(hidden_states.pop().unwrap_or_else(|| vec![0.0f32; n_embd]))
+}
+
+/// One layer of prefill for all prompt tokens at once: batched Q/K/V, output
+/// and FFN projections (GPU via CUDA when available, else multi-threaded
+/// CPU), with each token's causal attention computed in parallel.
+///
+/// Returns `false`, changing nothing, if the layer lacks a tensor this path
+/// needs; the caller then uses the per-token path.
+#[allow(clippy::too_many_arguments)]
+fn prefill_layer_batched(
+    cached: &CachedLayer,
+    layer_idx: u32,
+    hidden: &mut [Vec<f32>],
+    kv_layer: &mut crate::inference::kv_cache::LayerKvCache,
+    start_position: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    compute: Option<&MetalCompute>,
+) -> bool {
+    use crate::metal::compute::{
+        feed_forward_batched_f32_cpu, matmul_f32_cpu, rope_f32_multi_head,
+    };
+    let t = |name| find_tensor_in_layer(cached, name, layer_idx);
+    let (
+        Some(attn_norm),
+        Some(wq),
+        Some(wk),
+        Some(wv),
+        Some(wo),
+        Some(ffn_norm),
+        Some(wg),
+        Some(wu),
+        Some(wd),
+    ) = (
+        t("attn_norm.weight"),
+        t("attn_q.weight"),
+        t("attn_k.weight"),
+        t("attn_v.weight"),
+        t("attn_output.weight"),
+        t("ffn_norm.weight"),
+        t("ffn_gate.weight"),
+        t("ffn_up.weight"),
+        t("ffn_down.weight"),
+    )
+    else {
+        return false;
+    };
+    let n_tok = hidden.len();
+    let n_embd = hidden.first().map_or(0, |h| h.len());
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    if n_tok == 0
+        || n_embd == 0
+        || wq.len() < q_dim * n_embd
+        || wk.len() < kv_dim * n_embd
+        || wv.len() < kv_dim * n_embd
+        || wo.len() < n_embd * q_dim
+    {
+        return false;
+    }
+    let matmul = |w: &[f32], xs: &[f32], out: usize, inp: usize| match compute {
+        Some(c) => c.matmul_f32(w, xs, n_tok, out, inp),
+        None => matmul_f32_cpu(w, xs, n_tok, out, inp),
+    };
+    let normed = |hidden: &[Vec<f32>], w: &[f32]| -> Vec<f32> {
+        let mut xs = Vec::with_capacity(n_tok * n_embd);
+        for h in hidden {
+            let mut x = h.clone();
+            rms_norm(&mut x, w);
+            xs.extend_from_slice(&x);
+        }
+        xs
+    };
+
+    // Attention: projections for all tokens, RoPE, append to the KV cache.
+    let xs = normed(hidden, attn_norm);
+    let mut q = matmul(wq, &xs, q_dim, n_embd);
+    let mut k = matmul(wk, &xs, kv_dim, n_embd);
+    let v = matmul(wv, &xs, kv_dim, n_embd);
+    for i in 0..n_tok {
+        let pos = start_position + i;
+        rope_f32_multi_head(
+            &mut q[i * q_dim..(i + 1) * q_dim],
+            head_dim,
+            n_head,
+            pos,
+            DEFAULT_ROPE_THETA,
+        );
+        rope_f32_multi_head(
+            &mut k[i * kv_dim..(i + 1) * kv_dim],
+            head_dim,
+            n_head_kv,
+            pos,
+            DEFAULT_ROPE_THETA,
+        );
+    }
+    let base_len = kv_layer.seq_len();
+    for i in 0..n_tok {
+        kv_layer.append(
+            k[i * kv_dim..(i + 1) * kv_dim].to_vec(),
+            v[i * kv_dim..(i + 1) * kv_dim].to_vec(),
+        );
+    }
+    // Causal: token i attends to everything cached before it plus itself.
+    let mut attn = vec![0.0f32; n_tok * q_dim];
+    let kv_ref = &*kv_layer;
+    let work = n_tok * (base_len + n_tok) * q_dim;
+    crate::metal::compute::par_rows_by(&mut attn, q_dim, work, |first, out| {
+        for (j, o) in out.chunks_mut(q_dim).enumerate() {
+            let i = first + j;
+            let qi = &q[i * q_dim..(i + 1) * q_dim];
+            let a = crate::inference::attention::attend_cached(
+                qi,
+                kv_ref,
+                base_len + i + 1,
+                n_head,
+                n_head_kv,
+                head_dim,
+            );
+            o.copy_from_slice(&a);
+        }
+    });
+    let o = matmul(wo, &attn, n_embd, q_dim);
+    for (i, h) in hidden.iter_mut().enumerate() {
+        for (hv, ov) in h.iter_mut().zip(&o[i * n_embd..(i + 1) * n_embd]) {
+            *hv += ov;
+        }
+    }
+
+    // Feed-forward.
+    let xs = normed(hidden, ffn_norm);
+    let f = match compute {
+        Some(c) => c.feed_forward_batched_f32(&xs, n_tok, wg, wu, wd, n_embd),
+        None => feed_forward_batched_f32_cpu(&xs, n_tok, wg, wu, wd, n_embd),
+    };
+    for (i, h) in hidden.iter_mut().enumerate() {
+        for (hv, fv) in h.iter_mut().zip(&f[i * n_embd..(i + 1) * n_embd]) {
+            *hv += fv;
+        }
+    }
+    true
 }
 
 /// Run transformer forward pass (public entry point for speculative decoding)
@@ -1023,6 +1196,123 @@ pub fn generate_streaming<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data(n: usize, seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i as u32).wrapping_mul(2_654_435_761) ^ seed) % 1000) as f32 / 1000.0 - 0.5)
+            .collect()
+    }
+
+    /// The batched prefill layer must match running the tokens one by one
+    /// through the per-token path, including after earlier cached tokens.
+    #[test]
+    fn test_prefill_layer_batched_matches_per_token() {
+        let (n_embd, n_head, n_head_kv, n_ff) = (64, 4, 2, 96);
+        let head_dim = n_embd / n_head;
+        let kv_dim = n_head_kv * head_dim;
+        let mut tensors = std::collections::HashMap::new();
+        for (i, (name, n)) in [
+            ("attn_norm", n_embd),
+            ("attn_q", n_embd * n_embd),
+            ("attn_k", kv_dim * n_embd),
+            ("attn_v", kv_dim * n_embd),
+            ("attn_output", n_embd * n_embd),
+            ("ffn_norm", n_embd),
+            ("ffn_gate", n_ff * n_embd),
+            ("ffn_up", n_ff * n_embd),
+            ("ffn_down", n_embd * n_ff),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tensors.insert(format!("blk.0.{name}.weight"), data(n, i as u32 + 1));
+        }
+        let layer = CachedLayer {
+            layer_idx: 0,
+            tensors,
+            size_bytes: 0,
+        };
+        let w = |n: &str| find_tensor_in_layer(&layer, n, 0).unwrap();
+        let (n_past, n_tok) = (3, 7);
+        let tokens: Vec<Vec<f32>> = (0..n_past + n_tok)
+            .map(|t| data(n_embd, 100 + t as u32))
+            .collect();
+
+        // Reference: every token through the per-token path.
+        let mut kv_ref = crate::inference::kv_cache::LayerKvCache::new(n_head_kv, head_dim);
+        let mut want = Vec::new();
+        for (pos, tok) in tokens.iter().enumerate() {
+            let mut h = tok.clone();
+            let mut x = h.clone();
+            rms_norm(&mut x, w("attn_norm.weight"));
+            let a = crate::inference::attention::multi_head_attention_fused_rope(
+                &x,
+                w("attn_q.weight"),
+                w("attn_k.weight"),
+                w("attn_v.weight"),
+                w("attn_output.weight"),
+                n_head,
+                n_head_kv,
+                head_dim,
+                pos,
+                &mut kv_ref,
+                None,
+                DEFAULT_ROPE_THETA,
+            );
+            let f_in = crate::metal::compute::fused_post_attn_norm_f32_cpu(
+                &mut h,
+                &a,
+                w("ffn_norm.weight"),
+                1e-5,
+            );
+            let f = crate::inference::feed_forward::feed_forward(
+                &f_in,
+                w("ffn_gate.weight"),
+                w("ffn_up.weight"),
+                w("ffn_down.weight"),
+                n_embd,
+            );
+            h.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+            want.push(h);
+        }
+
+        // Batched: the first n_past tokens one at a time, then the rest as a batch.
+        let mut kv = crate::inference::kv_cache::LayerKvCache::new(n_head_kv, head_dim);
+        let mut past: Vec<Vec<f32>> = tokens[..n_past].to_vec();
+        for (i, h) in past.iter_mut().enumerate() {
+            let mut one = vec![h.clone()];
+            assert!(prefill_layer_batched(
+                &layer, 0, &mut one, &mut kv, i, n_head, n_head_kv, head_dim, None
+            ));
+            *h = one.pop().unwrap();
+        }
+        let mut batch: Vec<Vec<f32>> = tokens[n_past..].to_vec();
+        assert!(prefill_layer_batched(
+            &layer, 0, &mut batch, &mut kv, n_past, n_head, n_head_kv, head_dim, None
+        ));
+        assert_eq!(kv.seq_len(), n_past + n_tok);
+        for (t, got) in past.iter().chain(&batch).enumerate() {
+            for (g, w) in got.iter().zip(&want[t]) {
+                assert!((g - w).abs() < 1e-4, "token {t}: got {g}, want {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_prefill_layer_batched_declines_incomplete_layer() {
+        let layer = CachedLayer {
+            layer_idx: 0,
+            tensors: std::collections::HashMap::new(),
+            size_bytes: 0,
+        };
+        let mut kv = crate::inference::kv_cache::LayerKvCache::new(1, 4);
+        let mut h = vec![vec![1.0f32; 4]];
+        assert!(!prefill_layer_batched(
+            &layer, 0, &mut h, &mut kv, 0, 1, 1, 4, None
+        ));
+        assert_eq!(kv.seq_len(), 0);
+        assert_eq!(h[0], vec![1.0f32; 4]);
+    }
 
     #[test]
     fn test_inference_config_default() {

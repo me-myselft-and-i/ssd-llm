@@ -12,6 +12,7 @@ mod cuda;
 mod inference;
 mod metal;
 mod model;
+mod parallel;
 mod pull;
 mod ssd;
 
