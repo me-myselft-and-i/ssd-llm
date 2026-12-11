@@ -4,10 +4,10 @@ use super::cache::{weight_key, WeightCache, WeightKey};
 use super::MIN_GPU_ELEMENTS;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig,
-    PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError,
+    LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use half::slice::HalfFloatSliceExt;
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::warn;
@@ -21,6 +21,10 @@ const VRAM_RESERVE: usize = 1 << 30;
 const TOK_TILE: usize = 16;
 /// Prompt tokens per batched launch; bounds the activation buffers in VRAM.
 const TOKEN_CHUNK: usize = 256;
+/// fp16 elements per pinned staging buffer (32 MiB).
+const STAGING_ELEMS: usize = 16 << 20;
+/// Smallest f32 magnitude that rounds to infinity in fp16.
+const F16_OVERFLOW: f32 = 65520.0;
 
 static GLOBAL: OnceLock<Result<CudaGpu, String>> = OnceLock::new();
 
@@ -45,8 +49,39 @@ struct Inner {
     /// Tensors that overflow fp16; computed on the CPU so they are not
     /// re-converted on every call.
     rejected: HashSet<WeightKey>,
+    /// Pinned buffers for weight uploads; `None` if they could not be
+    /// allocated, in which case uploads go through an ordinary `Vec`.
+    staging: Option<Staging>,
     /// Set after a driver error; the backend then stays off for the process.
     failed: bool,
+}
+
+/// Two reusable page-locked host buffers that weights are converted into on
+/// their way to VRAM. Converting into a fresh multi-GB `Vec` instead spends
+/// most of the upload time on page faults, and copies from pageable memory
+/// go through an extra driver-side bounce. With two buffers, converting one
+/// piece overlaps with the copy of the previous one.
+struct Staging {
+    bufs: [PinnedHostSlice<u16>; 2],
+    /// Recorded after the copy out of the matching buffer was queued.
+    copied: [CudaEvent; 2],
+}
+
+impl Staging {
+    fn new(ctx: &Arc<CudaContext>) -> Result<Self, DriverError> {
+        // SAFETY: each buffer is written before the part that is copied
+        // to the GPU is read.
+        let alloc = || unsafe { ctx.alloc_pinned::<u16>(STAGING_ELEMS) };
+        let event = || {
+            ctx.new_event(Some(
+                cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC,
+            ))
+        };
+        Ok(Self {
+            bufs: [alloc()?, alloc()?],
+            copied: [event()?, event()?],
+        })
+    }
 }
 
 enum UploadError {
@@ -309,9 +344,10 @@ impl Inner {
             return Ok(None);
         }
         let stream = self.stream.clone();
+        let staging = self.staging.as_mut();
         match self
             .cache
-            .ensure(key, w.len() * 2, || upload_f16(&stream, w))
+            .ensure(key, w.len() * 2, || upload_f16(&stream, staging, w))
         {
             Ok(true) => Ok(Some(key)),
             Ok(false) => Ok(None),
@@ -387,30 +423,59 @@ fn rows_cfg(rows: usize) -> LaunchConfig {
     }
 }
 
-fn upload_f16(stream: &Arc<CudaStream>, w: &[f32]) -> Result<CudaSlice<u16>, UploadError> {
-    // Converting a large layer is a lot of scalar work without hardware F16C
-    // in the default x86-64 target, so it is spread across threads.
-    let mut h = vec![half::f16::ZERO; w.len()];
-    let overflow = std::sync::atomic::AtomicBool::new(false);
-    crate::parallel::par_rows(&mut h, w.len() * 8, |first, out| {
-        let src = &w[first..first + out.len()];
-        out.convert_from_f32_slice(src);
-        // An infinity that the input did not have means the value is out of
-        // fp16 range.
-        if out
-            .iter()
-            .zip(src)
-            .any(|(h, f)| h.is_infinite() && !f.is_infinite())
-        {
-            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+fn upload_f16(
+    stream: &Arc<CudaStream>,
+    staging: Option<&mut Staging>,
+    w: &[f32],
+) -> Result<CudaSlice<u16>, UploadError> {
+    let Some(st) = staging else {
+        let mut h = vec![half::f16::ZERO; w.len()];
+        if !to_f16(w, &mut h) {
+            return Err(UploadError::NotFp16);
         }
-    });
-    if overflow.into_inner() {
-        return Err(UploadError::NotFp16);
+        return stream
+            .clone_htod(h.reinterpret_cast())
+            .map_err(UploadError::Driver);
+    };
+    // SAFETY: every element is written by the copies below before use.
+    let mut dst = unsafe { stream.alloc::<u16>(w.len()) }.map_err(UploadError::Driver)?;
+    for (i, src) in w.chunks(STAGING_ELEMS).enumerate() {
+        let slot = i % 2;
+        // Wait until the GPU has finished reading this buffer's last piece.
+        st.copied[slot].synchronize().map_err(UploadError::Driver)?;
+        let buf = st.bufs[slot].as_mut_slice().map_err(UploadError::Driver)?;
+        let buf = &mut buf[..src.len()];
+        if !to_f16(src, buf.reinterpret_cast_mut()) {
+            // Earlier pieces may still be copying out of the staging buffers.
+            stream.synchronize().map_err(UploadError::Driver)?;
+            return Err(UploadError::NotFp16);
+        }
+        let at = i * STAGING_ELEMS;
+        stream
+            .memcpy_htod(&*buf, &mut dst.slice_mut(at..at + src.len()))
+            .map_err(UploadError::Driver)?;
+        st.copied[slot]
+            .record(stream)
+            .map_err(UploadError::Driver)?;
     }
-    stream
-        .clone_htod(h.reinterpret_cast())
-        .map_err(UploadError::Driver)
+    Ok(dst)
+}
+
+/// Convert `src` to fp16 in `dst`, in parallel. Returns `false` if a finite
+/// value is outside the fp16 range. Only `src` is read, so `dst` may be
+/// write-combined memory.
+fn to_f16(src: &[f32], dst: &mut [half::f16]) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let overflow = AtomicBool::new(false);
+    crate::parallel::par_rows(dst, src.len() * 8, |first, out| {
+        let src = &src[first..first + out.len()];
+        if src.iter().any(|v| v.is_finite() && v.abs() >= F16_OVERFLOW) {
+            overflow.store(true, Ordering::Relaxed);
+            return;
+        }
+        out.convert_from_f32_slice(src);
+    });
+    !overflow.into_inner()
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -530,6 +595,9 @@ fn init_device() -> Result<CudaGpu, String> {
         .map(|mb| mb << 20)
         .unwrap_or_else(|| free.saturating_sub(VRAM_RESERVE));
     let stream = ctx.default_stream();
+    let staging = Staging::new(&ctx)
+        .map_err(|e| warn!("pinned staging buffers unavailable, uploads will be slower: {e}"))
+        .ok();
 
     let gpu = CudaGpu {
         name,
@@ -546,6 +614,7 @@ fn init_device() -> Result<CudaGpu, String> {
             silu_mul,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
+            staging,
             failed: false,
         }),
     };
@@ -721,6 +790,34 @@ mod tests {
             let x = data(cols, 2);
             let got = g.matvec_f32(&w, &x, rows, cols).expect("ran on GPU");
             assert_close(&got, &matvec_f32_simd(&f16r(&w), &x, rows, cols));
+        }
+    }
+
+    /// A weight larger than one staging buffer, with a partial last piece,
+    /// exercises the double-buffered upload.
+    #[test]
+    fn test_cuda_upload_spanning_staging_buffers() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols) = (4099, 4104);
+        assert!(rows * cols > STAGING_ELEMS && (rows * cols) % STAGING_ELEMS != 0);
+        let w = data(rows * cols, 11);
+        let x = data(cols, 12);
+        let got = g.matvec_f32(&w, &x, rows, cols).expect("ran on GPU");
+        assert_close(&got, &matvec_f32_simd(&f16r(&w), &x, rows, cols));
+    }
+
+    #[test]
+    fn test_to_f16_flags_only_finite_values_out_of_range() {
+        let ok = [65504.0, -65519.0, f32::INFINITY, f32::NAN, 1.5];
+        let mut out = vec![half::f16::ZERO; ok.len()];
+        assert!(to_f16(&ok, &mut out));
+        assert_eq!(out[0].to_f32(), 65504.0);
+        assert_eq!(out[1].to_f32(), -65504.0);
+        assert!(out[2].is_infinite() && out[3].is_nan());
+        assert_eq!(out[4].to_f32(), 1.5);
+        for bad in [65520.0, -1e6] {
+            let mut out = [half::f16::ZERO];
+            assert!(!to_f16(&[bad], &mut out), "{bad} should not fit in fp16");
         }
     }
 

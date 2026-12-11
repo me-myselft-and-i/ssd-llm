@@ -8,6 +8,7 @@
 - **Faster attention over long contexts.** Attention read the cached V vectors with a stride, one position at a time for every output element. `attend_cached` reads each K/V row contiguously, which speeds up decode after a long prompt as well.
 - **Layer loading and GPU upload use all cores.** Dequantization and the f32 → fp16 conversion for VRAM were single-threaded. Both now split work across threads (`src/parallel.rs`, shared with the CPU matvecs).
 - TinyLlama 1.1B on an RTX 5070 Laptop: a 263-token prompt prefills in about 5 s instead of 22.5 s, an 11-token prompt in 3.2 s instead of 7.2 s (mostly one-time weight loading and upload), and decode after the long prompt went from 9 to 15 tok/s. Output is unchanged.
+- **Faster weight upload to VRAM.** Weights were converted to fp16 into a freshly allocated host buffer (over 2 GB for TinyLlama) every run, and most of that time went to page faults. They are now converted in 32 MiB pieces into two reusable pinned buffers, so converting one piece overlaps with the copy of the previous one. Prefill compute for an 11-token TinyLlama prompt dropped from about 2.4 s to 0.85 s, and a whole 40-token run from 5.3 s to 3.5 s.
 
 ### Added
 
