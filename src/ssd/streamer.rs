@@ -81,6 +81,37 @@ impl SsdStreamer {
         }
     }
 
+    /// Memory budget in bytes (the `--memory-budget` setting).
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Raw (still quantized) bytes of a tensor, straight from the mmap.
+    pub fn tensor_bytes(&self, tensor: &TensorInfo) -> Result<&[u8]> {
+        self.loader
+            .get_tensor_data(tensor.offset, tensor.size_bytes)
+    }
+
+    /// Dequantize a single row of a 2-D tensor, e.g. one token's embedding,
+    /// without decoding the rest of the matrix.
+    pub fn load_tensor_row_f32(&self, gguf: &GgufFile, name: &str, row: usize) -> Result<Vec<f32>> {
+        let tensor = gguf
+            .find_tensor(name)
+            .ok_or_else(|| anyhow::anyhow!("Tensor not found: {}", name))?;
+        let row_len = *tensor.dimensions.first().unwrap_or(&0) as usize;
+        let n_rows: u64 = tensor.dimensions.iter().skip(1).product();
+        anyhow::ensure!(
+            (row as u64) < n_rows,
+            "{name}: row {row} out of range ({n_rows} rows)"
+        );
+        let rb = crate::model::dequant::row_bytes(tensor.dtype, row_len) as u64;
+        let data = self
+            .loader
+            .get_tensor_data(tensor.offset + row as u64 * rb, rb)?;
+        crate::model::dequant::dequantize(data, tensor.dtype, row_len)
+            .map_err(|e| anyhow::anyhow!("tensor {name}: {e}"))
+    }
+
     /// Load a named tensor directly
     pub fn load_named_tensor_f32(&self, gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
         let tensor = gguf

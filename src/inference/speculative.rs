@@ -128,14 +128,8 @@ fn forward_single(
     let vocab_size = gguf.vocab_size() as usize;
 
     // Embed token
-    let mut hidden_state = vec![0.0f32; n_embd];
-    if let Ok(embeddings) = streamer.load_named_tensor_f32(gguf, "token_embd.weight") {
-        let start = token_id as usize * n_embd;
-        let end = start + n_embd;
-        if end <= embeddings.len() {
-            hidden_state = embeddings[start..end].to_vec();
-        }
-    }
+    let mut hidden_state =
+        crate::inference::transformer::embed_token(gguf, streamer, token_id, n_embd);
 
     // Run through all layers
     crate::inference::transformer::forward_pass_pub(
@@ -148,19 +142,10 @@ fn forward_single(
         prefetcher,
     )?;
 
-    // Project to logits
-    let mut final_hidden = hidden_state.clone();
-    if let Ok(norm_w) = streamer.load_named_tensor_f32(gguf, "output_norm.weight") {
-        crate::metal::compute::rmsnorm_f32_fast(&mut final_hidden, &norm_w, 1e-5);
-    }
-
-    let logits = if let Ok(output_weight) = streamer.load_named_tensor_f32(gguf, "output.weight") {
-        crate::metal::compute::matvec_f32_simd(&output_weight, &final_hidden, vocab_size, n_embd)
-    } else if let Ok(embd_weight) = streamer.load_named_tensor_f32(gguf, "token_embd.weight") {
-        crate::metal::compute::matvec_f32_simd(&embd_weight, &final_hidden, vocab_size, n_embd)
-    } else {
-        vec![0.0f32; vocab_size]
-    };
+    // Project to logits (weights read from the mmap; no per-token copy)
+    let logits =
+        crate::inference::output_head::OutputHead::streaming(gguf, streamer, vocab_size, n_embd)
+            .logits(&hidden_state, crate::metal::compute::MetalCompute::shared());
 
     Ok((logits, hidden_state))
 }
@@ -290,17 +275,8 @@ pub fn generate_speculative(
 
     let start = Instant::now();
 
-    // Batch prefill both models with prompt (load embeddings once per model)
+    // Prefill both models with the prompt
     {
-        let _t_n_embd_sz = target_gguf.n_embd() as usize;
-        let _d_n_embd_sz = draft_gguf.n_embd() as usize;
-        let _t_emb = target_streamer
-            .load_named_tensor_f32(target_gguf, "token_embd.weight")
-            .ok();
-        let _d_emb = draft_streamer
-            .load_named_tensor_f32(draft_gguf, "token_embd.weight")
-            .ok();
-
         for (pos, &token_id) in tokens.iter().enumerate() {
             // Target prefill
             forward_single(

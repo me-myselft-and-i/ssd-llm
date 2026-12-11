@@ -100,6 +100,7 @@ impl GgmlType {
             Self::IQ2XXS => 256,
             Self::IQ2XS => 256,
             Self::IQ2S => 256,
+            Self::IQ1S | Self::IQ1M => 256,
             _ => 32, // sensible default
         }
     }
@@ -129,6 +130,8 @@ impl GgmlType {
             Self::IQ2XXS => 2 + 256 / 8 * 2,   // f16 d + uint16_t qs[32] = 66
             Self::IQ2XS => 2 + 256 / 8 * 2 + 256 / 32, // f16 d + uint16_t qs[32] + uint8_t scales[8] = 74
             Self::IQ2S => 2 + 256 / 4 + 256 / 32 + 256 / 32, // f16 d + qs[64] + qh[8] + scales[8] = 82
+            Self::IQ1S => 2 + 256 / 8 + 256 / 16,
+            Self::IQ1M => 256 / 8 + 256 / 16 + 256 / 32,
             Self::I64 | Self::F64 => 8,
             _ => 2, // fallback
         }

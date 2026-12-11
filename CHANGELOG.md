@@ -4,9 +4,19 @@
 
 ### Added
 
-- **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on both macOS and Linux runners.
+- **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on both macOS and Linux runners. On macOS, `SSD_LLM_REQUIRE_METAL=1` makes the Metal kernel tests fail instead of skipping when no GPU is found.
+- **IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ1_M models** now load. llama.cpp's lookup grids are generated into `src/model/iq_tables.rs` and `src/metal/shaders/iq_tables.metal` by `scripts/gen_iq_tables.py`. IQ1_S/IQ1_M block sizes were added to the GGUF reader. Q8_K is decoded too.
+- **Multi-threaded CPU matvec.** Without a GPU every projection ran on one core. `matvec_f32_simd` and `matvec_quantized_cpu` now split rows across up to 16 threads (`SSD_LLM_THREADS` overrides; `1` disables), and the portable dot product uses 16 lanes so the compiler vectorizes it. TinyLlama Q8_0 decode on a 16-core x86 laptop went from 0.7 to about 6 tok/s.
+
+### Changed
+
+- **Output head loaded once per generation, not once per token.** `src/inference/output_head.rs` keeps the vocabulary projection as f32 when it fits in a quarter of the memory budget; otherwise it reads the quantized weights from the mmap and decodes them during the matvec. Speculative decoding and the server's batch scheduler use the zero-copy variant.
+- **Token embeddings read one row at a time** from the mmap instead of dequantizing the whole embedding table per token (generation, prefill, speculative decoding, batch scheduler, perplexity).
+- Metal and GPU contexts are created once per process (`MetalCompute::shared()`, `MetalGpu::shared()`) instead of once per forward pass, which recompiled every shader for each token on macOS.
 
 ### Fixed
+
+- **Quantized matvec used the wrong block layouts.** The CPU functions in `src/metal/compute.rs` and the Metal kernels in `kernels.metal` re-implemented each format with the same layout bugs the loader had. They are replaced by `matvec_quantized_cpu`, which decodes rows with `src/model/dequant.rs`, and by `src/metal/shaders/quant.metal`, one kernel per format (22 in all) translated from the same decoders. Both are tested against the dequantizer for every format.
 
 - **Quantized models loaded as zeros or garbage.** The SSD streamer decoded only Q8_0 correctly. Q4_0 and Q6_K used the wrong nibble order, so their elements came out permuted. All other types (Q4_K, Q5_K, Q3_K, Q2_K, Q4_1, Q5_0, Q5_1, IQ4_NL, IQ4_XS) were silently replaced with zeros. Most common downloads (Q4_K_M, Q5_K_M) therefore produced garbage text. The new `src/model/dequant.rs` implements llama.cpp's block layouts for F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K–Q6_K, IQ4_NL and IQ4_XS. Unsupported types (the remaining IQ formats) now fail with a clear error instead of loading as zeros.
 - **Wrong GGUF block sizes:** Q3_K was 174 bytes per block (actual: 110) and IQ4_XS 148 (actual: 136), so tensors of those types were sliced incorrectly.

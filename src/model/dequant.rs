@@ -12,6 +12,7 @@
 //!   Q3_K and Q6_K also store `d` last. Q4_K and Q5_K store `d`, `dmin` first.
 
 use crate::model::gguf::GgmlType;
+use crate::model::iq_tables::*;
 use anyhow::{bail, ensure, Result};
 
 const QK_K: usize = 256;
@@ -26,8 +27,42 @@ fn f16(b: &[u8], off: usize) -> f32 {
 /// Fails for types that have no decoder, rather than returning zeros: a
 /// model with silently zeroed weights produces fluent-looking garbage.
 pub fn dequantize(data: &[u8], dtype: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; n_elements];
+    dequantize_into(data, dtype, &mut out)?;
+    Ok(out)
+}
+
+/// Dequantize `out.len()` values of type `dtype` from `data` into `out`.
+pub fn dequantize_into(data: &[u8], dtype: GgmlType, out: &mut [f32]) -> Result<()> {
     let (block, size) = (dtype.block_size(), dtype.type_size());
-    let decode: fn(&[u8], &mut [f32]) = match dtype {
+    let decode = block_decoder(dtype)?;
+    let n_elements = out.len();
+    ensure!(
+        n_elements.is_multiple_of(block),
+        "{dtype:?} tensor has {n_elements} elements, not a multiple of the block size {block}"
+    );
+    let n_blocks = n_elements / block;
+    ensure!(
+        data.len() >= n_blocks * size,
+        "{dtype:?} tensor data is {} bytes, expected {}",
+        data.len(),
+        n_blocks * size
+    );
+    for (src, dst) in data.chunks_exact(size).zip(out.chunks_exact_mut(block)) {
+        decode(src, dst);
+    }
+    Ok(())
+}
+
+/// Bytes occupied by `n_elements` values of `dtype` (a whole number of blocks).
+pub fn row_bytes(dtype: GgmlType, n_elements: usize) -> usize {
+    n_elements / dtype.block_size() * dtype.type_size()
+}
+
+type BlockDecoder = fn(&[u8], &mut [f32]);
+
+fn block_decoder(dtype: GgmlType) -> Result<BlockDecoder> {
+    Ok(match dtype {
         GgmlType::F32 => |b, o| o[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         GgmlType::F16 => |b, o| o[0] = f16(b, 0),
         GgmlType::BF16 => {
@@ -43,29 +78,30 @@ pub fn dequantize(data: &[u8], dtype: GgmlType, n_elements: usize) -> Result<Vec
         GgmlType::Q4K => block_q4_k,
         GgmlType::Q5K => block_q5_k,
         GgmlType::Q6K => block_q6_k,
+        GgmlType::Q8K => block_q8_k,
         GgmlType::IQ4NL => block_iq4_nl,
         GgmlType::IQ4XS => block_iq4_xs,
+        GgmlType::IQ2XXS => block_iq2_xxs,
+        GgmlType::IQ2XS => block_iq2_xs,
+        GgmlType::IQ2S => block_iq2_s,
+        GgmlType::IQ3XXS => block_iq3_xxs,
+        GgmlType::IQ3S => block_iq3_s,
+        GgmlType::IQ1S => block_iq1_s,
+        GgmlType::IQ1M => block_iq1_m,
         other => bail!(
             "tensor type {other:?} is not supported yet; \
-             use a GGUF file quantized as F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K..Q6_K or IQ4_NL/XS"
+             use a GGUF file in another quantization (F16, BF16, Q*_0/1, Q*_K, IQ1..IQ4)"
         ),
-    };
-    ensure!(
-        n_elements.is_multiple_of(block),
-        "{dtype:?} tensor has {n_elements} elements, not a multiple of the block size {block}"
-    );
-    let n_blocks = n_elements / block;
-    ensure!(
-        data.len() >= n_blocks * size,
-        "{dtype:?} tensor data is {} bytes, expected {}",
-        data.len(),
-        n_blocks * size
-    );
-    let mut out = vec![0.0f32; n_elements];
-    for (src, dst) in data.chunks_exact(size).zip(out.chunks_exact_mut(block)) {
-        decode(src, dst);
+    })
+}
+
+/// Q8_K (292 B, llama.cpp's internal activation format): d (f32), qs[256] (i8),
+/// bsums[16] (i16, only used by integer dot products).
+fn block_q8_k(b: &[u8], y: &mut [f32]) {
+    let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    for j in 0..256 {
+        y[j] = (b[4 + j] as i8) as f32 * d;
     }
-    Ok(out)
 }
 
 /// Q4_0: d (f16), qs[16]. y = (q - 8) * d
@@ -253,28 +289,231 @@ fn block_iq4_xs(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// Byte `j` of a packed grid row.
+#[inline]
+fn grid_byte(row: u64, j: usize) -> f32 {
+    ((row >> (8 * j)) & 0xFF) as f32
+}
+
+#[inline]
+fn sign(bits: u8, j: usize) -> f32 {
+    if bits & (1 << j) != 0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn u16_at(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// 4-bit sub-block scales of IQ2_XS/IQ2_S/IQ3_S: entry k is nibble k%2 of byte k/2.
+#[inline]
+fn nibble(bytes: &[u8], k: usize) -> u8 {
+    (bytes[k / 2] >> (4 * (k % 2))) & 0x0F
+}
+
+/// IQ2_XXS (66 B): d, then 8 × (u32 grid indices, u32 signs+scale) per 32 elements.
+fn block_iq2_xxs(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    for g in 0..8 {
+        let (idx, aux) = (u32_at(b, 2 + 8 * g), u32_at(b, 6 + 8 * g));
+        let db = d * (0.5 + (aux >> 28) as f32) * 0.25;
+        for k in 0..4 {
+            let row = IQ2XXS_GRID[((idx >> (8 * k)) & 0xFF) as usize];
+            let signs = KSIGNS_IQ2XS[((aux >> (7 * k)) & 0x7F) as usize];
+            for j in 0..8 {
+                y[g * 32 + k * 8 + j] = db * grid_byte(row, j) * sign(signs, j);
+            }
+        }
+    }
+}
+
+/// IQ2_XS (74 B): d, qs[32] (u16: 9-bit grid index, 7-bit sign index), scales[8].
+fn block_iq2_xs(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    let scales = &b[66..74];
+    for i in 0..32 {
+        let q = u16_at(b, 2 + 2 * i);
+        let db = d * (0.5 + nibble(scales, i / 2) as f32) * 0.25;
+        let row = IQ2XS_GRID[(q & 511) as usize];
+        let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+        for j in 0..8 {
+            y[i * 8 + j] = db * grid_byte(row, j) * sign(signs, j);
+        }
+    }
+}
+
+/// IQ2_S (82 B): d, qs[32], signs[32], qh[8] (2 high index bits each), scales[8].
+fn block_iq2_s(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    let (qs, signs, qh, scales) = (&b[2..34], &b[34..66], &b[66..74], &b[74..82]);
+    for i in 0..32 {
+        let high = ((qh[i / 4] >> (2 * (i % 4))) & 0x03) as usize;
+        let row = IQ2S_GRID[qs[i] as usize | (high << 8)];
+        let db = d * (0.5 + nibble(scales, i / 2) as f32) * 0.25;
+        for j in 0..8 {
+            y[i * 8 + j] = db * grid_byte(row, j) * sign(signs[i], j);
+        }
+    }
+}
+
+/// IQ3_XXS (98 B): d, qs[64] (grid indices, 4 values each), 8 × u32 signs+scale.
+fn block_iq3_xxs(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    let qs = &b[2..66];
+    for g in 0..8 {
+        let aux = u32_at(b, 66 + 4 * g);
+        let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+        for k in 0..4 {
+            let signs = KSIGNS_IQ2XS[((aux >> (7 * k)) & 0x7F) as usize];
+            for h in 0..2 {
+                let row = IQ3XXS_GRID[qs[g * 8 + k * 2 + h] as usize] as u64;
+                for j in 0..4 {
+                    let e = h * 4 + j;
+                    y[g * 32 + k * 8 + e] = db * grid_byte(row, j) * sign(signs, e);
+                }
+            }
+        }
+    }
+}
+
+/// IQ3_S (110 B): d, qs[64], qh[8] (9th index bit), signs[32], scales[4].
+fn block_iq3_s(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    let (qs, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+    for g in 0..8 {
+        let db = d * (1 + 2 * nibble(scales, g) as u32) as f32;
+        for k in 0..4 {
+            let sb = signs[g * 4 + k];
+            for h in 0..2 {
+                let i = g * 8 + k * 2 + h;
+                let high = ((qh[i / 8] >> (i % 8)) & 1) as usize;
+                let row = IQ3S_GRID[qs[i] as usize | (high << 8)] as u64;
+                for j in 0..4 {
+                    let e = h * 4 + j;
+                    y[g * 32 + k * 8 + e] = db * grid_byte(row, j) * sign(sb, e);
+                }
+            }
+        }
+    }
+}
+
+const IQ1_DELTA: f32 = 0.125;
+
+/// IQ1 grid entries are signed bytes (-1, 0, 1).
+#[inline]
+fn grid_i8(row: u64, j: usize) -> f32 {
+    ((row >> (8 * j)) as u8 as i8) as f32
+}
+
+/// IQ1_S (50 B): d, qs[32] (low 8 index bits), qh[8] (u16: 3 index bits × 4, 3-bit scale, delta sign).
+fn block_iq1_s(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    let qs = &b[2..34];
+    for g in 0..8 {
+        let qh = u16_at(b, 34 + 2 * g);
+        let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+        let delta = if qh & 0x8000 == 0 {
+            IQ1_DELTA
+        } else {
+            -IQ1_DELTA
+        };
+        for k in 0..4 {
+            let idx = qs[g * 4 + k] as usize | ((((qh >> (3 * k)) & 7) as usize) << 8);
+            let row = IQ1S_GRID[idx];
+            for j in 0..8 {
+                y[g * 32 + k * 8 + j] = dl * (grid_i8(row, j) + delta);
+            }
+        }
+    }
+}
+
+/// IQ1_M (56 B): qs[32], qh[16] (2 × (3 index bits + delta sign) per byte),
+/// scales[8] (4 × u16: four 3-bit scales each, plus 4 bits of the f16 `d`).
+fn block_iq1_m(b: &[u8], y: &mut [f32]) {
+    let (qs, qh) = (&b[0..32], &b[32..48]);
+    let sc = [u16_at(b, 48), u16_at(b, 50), u16_at(b, 52), u16_at(b, 54)];
+    let d_bits =
+        (sc[0] & 0xF000) >> 12 | (sc[1] & 0xF000) >> 8 | (sc[2] & 0xF000) >> 4 | (sc[3] & 0xF000);
+    let d = half::f16::from_bits(d_bits).to_f32();
+    for g in 0..8 {
+        for h in 0..2 {
+            let s = g * 2 + h;
+            let dl = d * (2 * ((sc[s / 4] >> (3 * (s % 4))) & 7) + 1) as f32;
+            for k in 0..2 {
+                let i = g * 4 + h * 2 + k;
+                let bits = qh[i / 2] >> (4 * (i % 2));
+                let row = IQ1S_GRID[qs[i] as usize | (((bits & 7) as usize) << 8)];
+                let delta = if bits & 0x08 == 0 {
+                    IQ1_DELTA
+                } else {
+                    -IQ1_DELTA
+                };
+                for j in 0..8 {
+                    y[g * 32 + h * 16 + k * 8 + j] = dl * (grid_i8(row, j) + delta);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "dequant_fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
+/// Test helpers shared with the quantized matvec tests.
 #[cfg(test)]
-mod tests {
-    use super::fixtures::{BLOCK_SIZES, FIXTURES};
-    use super::*;
+pub(crate) mod test_util {
+    use super::fixtures::Fixture;
+    use crate::model::gguf::GgmlType;
 
-    fn ggml_type(name: &str) -> GgmlType {
+    pub fn ggml_type(name: &str) -> GgmlType {
         (0..=30)
             .map(GgmlType::from_u32)
             .find(|t| format!("{t:?}") == name)
             .unwrap_or_else(|| panic!("no GgmlType named {name}"))
     }
 
-    fn hex(s: &str) -> Vec<u8> {
+    pub fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
     }
+
+    /// A `rows × fixture.n_elements` matrix whose row r is the fixture's
+    /// blocks rotated left by r, plus an input vector.
+    pub fn matrix(f: &Fixture, rows: usize) -> (GgmlType, Vec<u8>, Vec<f32>, usize) {
+        let t = ggml_type(f.dtype);
+        let bytes = hex(f.bytes);
+        let size = t.type_size();
+        let blocks: Vec<&[u8]> = bytes.chunks_exact(size).collect();
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for i in 0..blocks.len() {
+                w.extend_from_slice(blocks[(i + r) % blocks.len()]);
+            }
+        }
+        let x = (0..f.n_elements)
+            .map(|i| ((i * 37 % 101) as f32 / 101.0) - 0.4)
+            .collect();
+        (t, w, x, f.n_elements)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{BLOCK_SIZES, FIXTURES};
+    use super::test_util::{ggml_type, hex};
+    use super::*;
 
     #[test]
     fn test_matches_llama_cpp_reference() {
@@ -346,8 +585,20 @@ mod tests {
 
     #[test]
     fn test_unsupported_type_is_an_error_not_zeros() {
-        let err = dequantize(&[0u8; 66], GgmlType::IQ2XXS, 256).unwrap_err();
+        let err = dequantize(&[0u8; 40], GgmlType::Q8_1, 32).unwrap_err();
         assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn test_q8_k() {
+        // Not a file format (no gguf reference); layout per ggml-common.h block_q8_K.
+        let mut b = 0.5f32.to_le_bytes().to_vec();
+        b.extend((0..256).map(|j| (j as i8).wrapping_sub(100) as u8));
+        b.extend([0u8; 32]);
+        let y = dequantize(&b, GgmlType::Q8K, 256).unwrap();
+        for (j, v) in y.iter().enumerate() {
+            assert_eq!(*v, ((j as i8).wrapping_sub(100)) as f32 * 0.5);
+        }
     }
 
     #[test]

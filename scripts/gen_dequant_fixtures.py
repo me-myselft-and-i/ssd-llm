@@ -33,6 +33,13 @@ TYPES = {
     "Q6K": (T.Q6_K, [208]),
     "IQ4NL": (T.IQ4_NL, [0]),
     "IQ4XS": (T.IQ4_XS, [0]),
+    "IQ2XXS": (T.IQ2_XXS, [0]),
+    "IQ2XS": (T.IQ2_XS, [0]),
+    "IQ2S": (T.IQ2_S, [0]),
+    "IQ3XXS": (T.IQ3_XXS, [0]),
+    "IQ3S": (T.IQ3_S, [0]),
+    "IQ1S": (T.IQ1_S, [0]),
+    "IQ1M": (T.IQ1_M, "iq1m"),
 }
 N_BLOCKS = 2
 STRIDE = 13
@@ -50,6 +57,16 @@ def block_bytes(rng, qtype, scale_offsets):
         return (vals.view(np.uint32) >> 16).astype(np.uint16).tobytes(), n
     raw = bytearray(rng.getrandbits(8) for _ in range(size * n))
     for b in range(n):
+        if scale_offsets == "iq1m":
+            # IQ1_M splits its f16 scale over the top nibbles of 4 u16 words
+            # at bytes 48..56: word w holds bits 4w..4w+4 of the f16.
+            bits = int(np.float16(rng.uniform(0.001, 0.05)).view(np.uint16))
+            for w in range(4):
+                off = b * size + 48 + 2 * w
+                word = int.from_bytes(raw[off : off + 2], "little") & 0x0FFF
+                word |= ((bits >> (4 * w)) & 0xF) << 12
+                raw[off : off + 2] = word.to_bytes(2, "little")
+            continue
         for off in scale_offsets:
             scale = np.float16(rng.uniform(0.001, 0.05) * rng.choice([-1, 1]))
             raw[b * size + off : b * size + off + 2] = scale.tobytes()
@@ -94,8 +111,7 @@ def main():
     for name, (qtype, _) in TYPES.items():
         block, size = GGML_QUANT_SIZES[qtype]
         print(f'    ("{name}", {block}, {size}),')
-    for name, qtype in [("IQ2XXS", T.IQ2_XXS), ("IQ2XS", T.IQ2_XS), ("IQ2S", T.IQ2_S),
-                        ("IQ3XXS", T.IQ3_XXS), ("IQ3S", T.IQ3_S), ("Q8K", T.Q8_K)]:
+    for name, qtype in [("Q8K", T.Q8_K)]:
         block, size = GGML_QUANT_SIZES[qtype]
         print(f'    ("{name}", {block}, {size}),')
     print("];")
