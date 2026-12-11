@@ -56,6 +56,9 @@ impl MmapLoader {
                 libc::madvise(ptr as *mut libc::c_void, size as usize, libc::MADV_WILLNEED);
             }
         }
+        // madvise hints are Unix-only; nothing to do elsewhere.
+        #[cfg(not(unix))]
+        let _ = (abs_offset, size);
     }
 
     /// Release (evict) tensor data from memory using madvise DONTNEED
@@ -68,6 +71,9 @@ impl MmapLoader {
                 libc::madvise(ptr as *mut libc::c_void, size as usize, libc::MADV_DONTNEED);
             }
         }
+        // madvise hints are Unix-only; nothing to do elsewhere.
+        #[cfg(not(unix))]
+        let _ = (abs_offset, size);
     }
 
     /// Total file size

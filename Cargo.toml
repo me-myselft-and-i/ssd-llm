@@ -25,6 +25,15 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
+# NVIDIA GPU backend (feature "cuda"). The driver and NVRTC are loaded at
+# runtime, so building needs no CUDA Toolkit and the binary still runs on
+# machines without an NVIDIA GPU.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13000"] }
+
+[features]
+default = []
+# NVIDIA CUDA backend for Windows/Linux: `cargo build --release --features cuda`
+cuda = ["dep:cudarc"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.29"

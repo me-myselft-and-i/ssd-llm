@@ -7,6 +7,7 @@
 //! v0.3: Added Metal shader compilation, GPU dispatch for matvec/rmsnorm/softmax,
 //!       and quantized Q4_0/Q8_0 on-GPU dequant+matmul kernels.
 
+use crate::cuda::CudaGpu;
 use crate::metal::gpu::MetalGpu;
 use crate::model::gguf::GgmlType;
 use tracing::{debug, info, warn};
@@ -21,6 +22,8 @@ pub struct MetalCompute {
     shader_lib: Option<String>,
     /// Real Metal GPU context (v0.4)
     gpu: Option<MetalGpu>,
+    /// NVIDIA CUDA backend, used when Metal is absent (Windows/Linux).
+    cuda: Option<&'static CudaGpu>,
 }
 
 unsafe impl Send for MetalCompute {}
@@ -51,9 +54,18 @@ impl MetalCompute {
         }
     }
 
-    /// Create a new Metal compute context, compiling shaders if possible
+    /// Create a compute context: Metal on macOS, otherwise the CUDA backend
+    /// when an NVIDIA GPU is usable. `None` means CPU only.
     pub fn new() -> Option<Self> {
         if !Self::is_available() {
+            if let Some(cuda) = CudaGpu::global() {
+                return Some(Self {
+                    available: false,
+                    shader_lib: None,
+                    gpu: None,
+                    cuda: Some(cuda),
+                });
+            }
             warn!("Metal not available, falling back to CPU");
             return None;
         }
@@ -75,6 +87,7 @@ impl MetalCompute {
             available: true,
             shader_lib,
             gpu,
+            cuda: None,
         })
     }
 
@@ -155,6 +168,24 @@ impl MetalCompute {
         if let Some(ref gpu) = self.gpu {
             if gpu.should_dispatch(out_dim * in_dim) {
                 return gpu.matvec_f32(w, x, out_dim, in_dim);
+            }
+        }
+        self.matvec_f32_offload(w, x, out_dim, in_dim)
+    }
+
+    /// Matrix-vector multiply on a discrete GPU (CUDA) when one is active and
+    /// the weight can be kept resident in VRAM; CPU SIMD otherwise. Never uses
+    /// Metal, so callers that were CPU-only on macOS stay CPU-only there.
+    pub fn matvec_f32_offload(
+        &self,
+        w: &[f32],
+        x: &[f32],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Vec<f32> {
+        if let Some(cuda) = self.cuda {
+            if let Some(y) = cuda.matvec_f32(w, x, out_dim, in_dim) {
+                return y;
             }
         }
         matvec_f32_simd(w, x, out_dim, in_dim)
@@ -249,9 +280,14 @@ impl MetalCompute {
         None
     }
 
-    /// Whether GPU dispatch is active
+    /// Whether GPU dispatch is active (Metal or CUDA)
     pub fn has_gpu(&self) -> bool {
-        self.gpu.is_some()
+        self.gpu.is_some() || self.cuda.is_some()
+    }
+
+    /// The CUDA backend, if this context uses one.
+    pub fn cuda(&self) -> Option<&'static CudaGpu> {
+        self.cuda
     }
 
     /// Get path to compiled shader library
@@ -276,6 +312,11 @@ impl MetalCompute {
         {
             if let Some(gpu) = &self.gpu {
                 return gpu.fused_qkv_f32(wq, wk, wv, x, q_dim, kv_dim, n_embd);
+            }
+        }
+        if let Some(cuda) = self.cuda {
+            if let Some(qkv) = cuda.qkv_f32(wq, wk, wv, x, q_dim, kv_dim, n_embd) {
+                return qkv;
             }
         }
         // CPU fallback
@@ -304,6 +345,14 @@ impl MetalCompute {
                 return gpu.fused_qkv_rope_f32(
                     wq, wk, wv, x, q_dim, kv_dim, n_embd, head_dim, position, theta_base,
                 );
+            }
+        }
+        if let Some(cuda) = self.cuda {
+            // Projections on the GPU; RoPE is a few KB of work, done on the CPU.
+            if let Some((mut q, mut k, v)) = cuda.qkv_f32(wq, wk, wv, x, q_dim, kv_dim, n_embd) {
+                rope_f32_multi_head(&mut q, head_dim, q_dim / head_dim, position, theta_base);
+                rope_f32_multi_head(&mut k, head_dim, kv_dim / head_dim, position, theta_base);
+                return (q, k, v);
             }
         }
         // CPU fallback
@@ -357,6 +406,14 @@ impl MetalCompute {
                         n_embd,
                     );
                 }
+            }
+        }
+        if let Some(cuda) = self.cuda {
+            // Norm on the CPU (n_embd floats), vocabulary projection on the GPU.
+            let mut x_norm = x.to_vec();
+            rmsnorm_f32_fast(&mut x_norm, norm_weight, 1e-5);
+            if let Some(logits) = cuda.matvec_f32(out_weight, &x_norm, vocab_size, n_embd) {
+                return logits;
             }
         }
         // CPU fallback

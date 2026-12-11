@@ -120,6 +120,26 @@ cargo build --release
 # Binary at: ./target/release/ssd-llm
 ```
 
+### NVIDIA GPUs (Windows / Linux)
+
+Metal is macOS-only. On Windows and Linux, build with the `cuda` feature to offload work to an NVIDIA GPU:
+
+```bash
+cargo build --release --features cuda
+```
+
+- **Build:** needs no CUDA Toolkit. The CUDA driver and NVRTC are loaded at runtime, and a binary built this way still runs on the CPU on machines without an NVIDIA GPU.
+- **Run:** needs an NVIDIA driver with CUDA 13 support (R580 or newer) and [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 13.x, which provides NVRTC to compile the kernels to native code for your GPU at startup. The toolkit may be newer than the driver. `CUDA_PATH`'s `bin` folders are searched automatically.
+- **What runs on the GPU:** the large matrix-vector products: the Q/K/V and attention output projections, the SwiGLU feed-forward and the vocabulary projection. Norms, RoPE and attention scores stay on the CPU, where they're cheaper than a PCIe round trip.
+- **VRAM:** weights are cached in VRAM as fp16. Layers that don't fit run on the CPU. On a discrete GPU, copying a weight over PCIe for a single use is slower than the CPU, so the GPU only helps for the weights it can keep resident. A model whose f32 weights are N GB needs about N/2 GB of VRAM to run entirely on the GPU.
+- At startup, `ssd-llm` prints `✓ CUDA GPU acceleration active: <GPU> …`, or the reason it fell back to the CPU.
+
+| Environment variable | Effect |
+|---|---|
+| `SSD_LLM_NO_CUDA=1` | Turn the CUDA backend off |
+| `SSD_LLM_CUDA_DEVICE=N` | Use GPU number N (default 0) |
+| `SSD_LLM_CUDA_VRAM_MB=N` | Limit the VRAM weight cache to N MiB (default: free VRAM minus 1 GiB) |
+
 ## Quick Start
 
 ```bash
