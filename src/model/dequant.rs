@@ -203,7 +203,7 @@ fn block_q3_k(b: &[u8], y: &mut [f32]) {
 }
 
 /// 6-bit scales and mins of Q4_K/Q5_K, packed in 12 bytes.
-fn scale_min_k4(s: &[u8]) -> ([u8; 8], [u8; 8]) {
+pub(crate) fn scale_min_k4(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     let (mut sc, mut mn) = ([0u8; 8], [0u8; 8]);
     for j in 0..4 {
         sc[j] = s[j] & 0x3F;

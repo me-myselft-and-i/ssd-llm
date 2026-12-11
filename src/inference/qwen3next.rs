@@ -1,0 +1,1679 @@
+//! Qwen3-Next (`general.architecture = qwen3next`), e.g. Qwen3-Coder-Next.
+//!
+//! A hybrid model: three of every four layers use Gated DeltaNet, a linear
+//! attention with a fixed-size recurrent state; every fourth layer uses
+//! full attention with an output gate and partial RoPE. Every layer's
+//! feed-forward is a mixture of 512 small experts (10 used per token) plus
+//! an always-on shared expert.
+//!
+//! The model has 80B parameters but uses only ~3B per token, so weights are
+//! read still quantized from the memory-mapped GGUF files and only the
+//! experts the router picks are decoded. Follows llama.cpp's
+//! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
+
+use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
+use crate::inference::sampler::Sampler;
+use crate::metal::compute::dot_f32_lanes as dot;
+use crate::model::dequant::{dequantize, dequantize_into, row_bytes};
+use crate::model::gguf::{GgmlType, GgufFile};
+use crate::model::qdot;
+use crate::model::split_gguf::{SplitModel, TensorRef};
+use crate::parallel::{par_rows, par_rows_by};
+use anyhow::{bail, ensure, Context, Result};
+use std::io::Write;
+use std::time::Instant;
+
+pub const ARCH: &str = "qwen3next";
+
+/// Prompt tokens processed together by `prefill`; bounds its memory use.
+const PREFILL_CHUNK: usize = 256;
+
+/// Up to this many inputs per matrix, rows are dotted straight from the
+/// quantized data instead of being decoded once and reused.
+const FUSED_MAX_INPUTS: usize = 2;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    /// Leading dimensions of each attention head that RoPE rotates.
+    pub rope_dims: usize,
+    pub rope_theta: f32,
+    pub eps: f32,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
+    pub conv_kernel: usize,
+    pub ssm_k_heads: usize,
+    pub ssm_v_heads: usize,
+    pub ssm_k_dim: usize,
+    pub ssm_v_dim: usize,
+    pub full_attn_interval: usize,
+}
+
+impl Config {
+    pub fn from_gguf(g: &GgufFile) -> Result<Self> {
+        let get = |k: &str| g.metadata.get(&format!("{ARCH}.{k}"));
+        let u = |k: &str| -> Result<usize> {
+            get(k)
+                .and_then(|v| v.as_u32())
+                .map(|v| v as usize)
+                .with_context(|| format!("GGUF metadata has no {ARCH}.{k}"))
+        };
+        let f = |k: &str| -> Result<f32> {
+            get(k)
+                .and_then(|v| v.as_f32())
+                .with_context(|| format!("GGUF metadata has no {ARCH}.{k}"))
+        };
+        let ssm_v_heads = u("ssm.time_step_rank")?;
+        let cfg = Self {
+            n_layer: u("block_count")?,
+            n_embd: u("embedding_length")?,
+            n_head: u("attention.head_count")?,
+            n_head_kv: u("attention.head_count_kv")?,
+            head_dim: u("attention.key_length")?,
+            rope_dims: u("rope.dimension_count")?,
+            rope_theta: f("rope.freq_base")?,
+            eps: f("attention.layer_norm_rms_epsilon")?,
+            n_expert: u("expert_count")?,
+            n_expert_used: u("expert_used_count")?,
+            n_ff_exp: u("expert_feed_forward_length")?,
+            n_ff_shexp: u("expert_shared_feed_forward_length")?,
+            conv_kernel: u("ssm.conv_kernel")?,
+            ssm_k_heads: u("ssm.group_count")?,
+            ssm_v_heads,
+            ssm_k_dim: u("ssm.state_size")?,
+            ssm_v_dim: u("ssm.inner_size")? / ssm_v_heads.max(1),
+            full_attn_interval: u("full_attention_interval").unwrap_or(4),
+        };
+        ensure!(
+            cfg.n_head_kv > 0
+                && cfg.n_head.is_multiple_of(cfg.n_head_kv)
+                && cfg.ssm_k_heads > 0
+                && cfg.ssm_v_heads.is_multiple_of(cfg.ssm_k_heads)
+                && cfg.rope_dims <= cfg.head_dim
+                && cfg.rope_dims.is_multiple_of(2)
+                && cfg.conv_kernel >= 1
+                && cfg.n_expert_used <= cfg.n_expert
+                && cfg.full_attn_interval > 0,
+            "inconsistent {ARCH} hyperparameters: {cfg:?}"
+        );
+        Ok(cfg)
+    }
+
+    pub fn is_recurrent(&self, layer: usize) -> bool {
+        !(layer + 1).is_multiple_of(self.full_attn_interval)
+    }
+
+    fn conv_dim(&self) -> usize {
+        2 * self.ssm_k_heads * self.ssm_k_dim + self.ssm_v_heads * self.ssm_v_dim
+    }
+}
+
+/// A row-major quantized matrix borrowed from the model file.
+#[derive(Clone, Copy)]
+struct QMat<'a> {
+    data: &'a [u8],
+    dtype: GgmlType,
+    rows: usize,
+    cols: usize,
+}
+
+impl<'a> QMat<'a> {
+    fn row_bytes(&self) -> usize {
+        row_bytes(self.dtype, self.cols)
+    }
+
+    /// Rows `first..first + n`, e.g. one expert of a packed expert tensor.
+    fn rows(&self, first: usize, n: usize) -> QMat<'a> {
+        let rb = self.row_bytes();
+        QMat {
+            data: &self.data[first * rb..(first + n) * rb],
+            rows: n,
+            ..*self
+        }
+    }
+}
+
+/// How a DeltaNet layer projects its input to q, k, v and the output gate z.
+enum Qkvz<'a> {
+    /// One `ssm_in` matrix whose output is interleaved per key-head group as
+    /// [q, k, v.., z..] (the layout of the official Qwen GGUFs).
+    Interleaved(QMat<'a>),
+    /// Separate `attn_qkv` (already in q, k, v order) and `attn_gate` (z).
+    Split { qkv: QMat<'a>, z: QMat<'a> },
+}
+
+struct DeltaNet<'a> {
+    qkvz: Qkvz<'a>,
+    ba: QMat<'a>,
+    /// Depthwise causal conv weights, `conv_kernel` per channel.
+    conv: Vec<f32>,
+    dt_bias: Vec<f32>,
+    /// Stored already negated: −exp(A_log).
+    a: Vec<f32>,
+    norm: Vec<f32>,
+    out: QMat<'a>,
+}
+
+struct Attention<'a> {
+    /// Outputs query and gate interleaved per head: [q(head_dim), gate(head_dim)].
+    wq: QMat<'a>,
+    wk: QMat<'a>,
+    wv: QMat<'a>,
+    wo: QMat<'a>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+}
+
+enum Mixer<'a> {
+    Attention(Attention<'a>),
+    DeltaNet(DeltaNet<'a>),
+}
+
+struct Layer<'a> {
+    attn_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    mixer: Mixer<'a>,
+    router: QMat<'a>,
+    gate_exps: QMat<'a>,
+    up_exps: QMat<'a>,
+    down_exps: QMat<'a>,
+    gate_sh: QMat<'a>,
+    up_sh: QMat<'a>,
+    down_sh: QMat<'a>,
+    /// Input weights of the shared expert's scalar sigmoid gate.
+    sh_gate: Vec<f32>,
+}
+
+pub struct Qwen3Next<'a> {
+    pub cfg: Config,
+    embd: QMat<'a>,
+    output_norm: Vec<f32>,
+    output: QMat<'a>,
+    layers: Vec<Layer<'a>>,
+    vocab: usize,
+}
+
+/// Per-sequence state: the KV cache of attention layers and the conv and
+/// recurrent states of DeltaNet layers.
+pub struct State {
+    pub pos: usize,
+    layers: Vec<LayerState>,
+}
+
+enum LayerState {
+    Attention { k: Vec<f32>, v: Vec<f32> },
+    DeltaNet { conv: Vec<f32>, s: Vec<f32> },
+}
+
+impl<'a> Qwen3Next<'a> {
+    pub fn load(model: &'a SplitModel) -> Result<Self> {
+        Self::build(Config::from_gguf(&model.gguf)?, |name| model.tensor(name))
+    }
+
+    /// Assemble the model from tensors looked up by GGUF name, checking
+    /// every shape against `cfg`.
+    fn build(cfg: Config, get: impl Fn(&str) -> Option<TensorRef<'a>>) -> Result<Self> {
+        let c = &cfg;
+        let t = |name: &str| -> Result<TensorRef<'a>> {
+            get(name).with_context(|| format!("model has no tensor {name}"))
+        };
+        let mat = |name: &str, cols: usize, rows: usize| -> Result<QMat<'a>> {
+            let t = t(name)?;
+            let n: u64 = t.dims.iter().product();
+            ensure!(
+                t.dims.first() == Some(&(cols as u64)) && n == (rows * cols) as u64,
+                "{name} has shape {:?}, expected {cols} × {rows}",
+                t.dims
+            );
+            let m = QMat {
+                data: t.data,
+                dtype: t.dtype,
+                rows,
+                cols,
+            };
+            ensure!(
+                cols.is_multiple_of(t.dtype.block_size()) && t.data.len() >= rows * m.row_bytes(),
+                "{name}: {:?} rows of {cols} do not fit its data",
+                t.dtype
+            );
+            Ok(m)
+        };
+        let vec = |name: &str, len: usize| -> Result<Vec<f32>> {
+            let t = t(name)?;
+            let n: u64 = t.dims.iter().product();
+            ensure!(
+                n == len as u64,
+                "{name} has shape {:?}, expected {len}",
+                t.dims
+            );
+            dequantize(t.data, t.dtype, len)
+        };
+        let has = |name: &str| get(name).is_some();
+
+        let vocab = t("token_embd.weight")?.dims.get(1).copied().unwrap_or(0) as usize;
+        let e = c.n_embd;
+        let output = if has("output.weight") {
+            mat("output.weight", e, vocab)?
+        } else {
+            mat("token_embd.weight", e, vocab)?
+        };
+        let (key_dim, value_dim) = (c.ssm_k_heads * c.ssm_k_dim, c.ssm_v_heads * c.ssm_v_dim);
+
+        let mut layers = Vec::with_capacity(c.n_layer);
+        for il in 0..c.n_layer {
+            let n = |s: &str| format!("blk.{il}.{s}");
+            let mixer = if c.is_recurrent(il) {
+                let qkvz = if has(&n("ssm_in.weight")) {
+                    Qkvz::Interleaved(mat(&n("ssm_in.weight"), e, 2 * key_dim + 2 * value_dim)?)
+                } else {
+                    Qkvz::Split {
+                        qkv: mat(&n("attn_qkv.weight"), e, 2 * key_dim + value_dim)?,
+                        z: mat(&n("attn_gate.weight"), e, value_dim)?,
+                    }
+                };
+                Mixer::DeltaNet(DeltaNet {
+                    qkvz,
+                    ba: mat(&n("ssm_ba.weight"), e, 2 * c.ssm_v_heads)?,
+                    conv: vec(&n("ssm_conv1d.weight"), c.conv_kernel * c.conv_dim())?,
+                    dt_bias: vec(&n("ssm_dt.bias"), c.ssm_v_heads)?,
+                    a: vec(&n("ssm_a"), c.ssm_v_heads)?,
+                    norm: vec(&n("ssm_norm.weight"), c.ssm_v_dim)?,
+                    out: mat(&n("ssm_out.weight"), value_dim, e)?,
+                })
+            } else {
+                let q_dim = c.n_head * c.head_dim;
+                let kv_dim = c.n_head_kv * c.head_dim;
+                Mixer::Attention(Attention {
+                    wq: mat(&n("attn_q.weight"), e, 2 * q_dim)?,
+                    wk: mat(&n("attn_k.weight"), e, kv_dim)?,
+                    wv: mat(&n("attn_v.weight"), e, kv_dim)?,
+                    wo: mat(&n("attn_output.weight"), q_dim, e)?,
+                    q_norm: vec(&n("attn_q_norm.weight"), c.head_dim)?,
+                    k_norm: vec(&n("attn_k_norm.weight"), c.head_dim)?,
+                })
+            };
+            layers.push(Layer {
+                attn_norm: vec(&n("attn_norm.weight"), e)?,
+                post_norm: vec(&n("post_attention_norm.weight"), e)?,
+                mixer,
+                router: mat(&n("ffn_gate_inp.weight"), e, c.n_expert)?,
+                gate_exps: mat(&n("ffn_gate_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
+                up_exps: mat(&n("ffn_up_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
+                down_exps: mat(&n("ffn_down_exps.weight"), c.n_ff_exp, c.n_expert * e)?,
+                gate_sh: mat(&n("ffn_gate_shexp.weight"), e, c.n_ff_shexp)?,
+                up_sh: mat(&n("ffn_up_shexp.weight"), e, c.n_ff_shexp)?,
+                down_sh: mat(&n("ffn_down_shexp.weight"), c.n_ff_shexp, e)?,
+                sh_gate: vec(&n("ffn_gate_inp_shexp.weight"), e)?,
+            });
+        }
+
+        Ok(Self {
+            embd: mat("token_embd.weight", e, vocab)?,
+            output_norm: vec("output_norm.weight", e)?,
+            output,
+            layers,
+            vocab,
+            cfg,
+        })
+    }
+
+    pub fn new_state(&self) -> State {
+        let c = &self.cfg;
+        let layers = (0..c.n_layer)
+            .map(|il| {
+                if c.is_recurrent(il) {
+                    LayerState::DeltaNet {
+                        conv: vec![0.0; (c.conv_kernel - 1) * c.conv_dim()],
+                        s: vec![0.0; c.ssm_v_heads * c.ssm_k_dim * c.ssm_v_dim],
+                    }
+                } else {
+                    LayerState::Attention {
+                        k: Vec::new(),
+                        v: Vec::new(),
+                    }
+                }
+            })
+            .collect();
+        State { pos: 0, layers }
+    }
+
+    /// Run one token through the model, updating `state`. Returns the
+    /// next-token logits when `want_logits` (skipping the 150k-row output
+    /// projection for prompt tokens whose logits are not needed).
+    pub fn forward(
+        &self,
+        state: &mut State,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let c = &self.cfg;
+        ensure!(
+            (token as usize) < self.vocab,
+            "token {token} outside the vocabulary"
+        );
+        let rb = self.embd.row_bytes();
+        let at = token as usize * rb;
+        let mut x = dequantize(&self.embd.data[at..at + rb], self.embd.dtype, c.n_embd)?;
+        let pos = state.pos;
+
+        for (layer, ls) in self.layers.iter().zip(state.layers.iter_mut()) {
+            let mut h = x.clone();
+            rms_norm(&mut h, &layer.attn_norm, c.eps);
+            let mixed = match (&layer.mixer, ls) {
+                (Mixer::Attention(a), LayerState::Attention { k, v }) => {
+                    self.attention(a, &h, k, v, pos)?
+                }
+                (Mixer::DeltaNet(d), LayerState::DeltaNet { conv, s }) => {
+                    self.delta_net(d, &h, conv, s)?
+                }
+                _ => bail!("layer state does not match the layer type"),
+            };
+            add(&mut x, &mixed);
+
+            let mut h = x.clone();
+            rms_norm(&mut h, &layer.post_norm, c.eps);
+            add(&mut x, &self.moe(layer, &h)?);
+        }
+        state.pos += 1;
+
+        if !want_logits {
+            return Ok(None);
+        }
+        rms_norm(&mut x, &self.output_norm, c.eps);
+        Ok(matvec_many(&[(self.output, &x)])?.pop())
+    }
+
+    fn attention(
+        &self,
+        a: &Attention,
+        h: &[f32],
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        let [qg, mut k, v] = take3(matvec_many(&[(a.wq, h), (a.wk, h), (a.wv, h)])?);
+
+        // Split the interleaved [q, gate] per head.
+        let mut q = vec![0.0; c.n_head * hd];
+        let mut gate = vec![0.0; c.n_head * hd];
+        for i in 0..c.n_head {
+            q[i * hd..][..hd].copy_from_slice(&qg[2 * i * hd..][..hd]);
+            gate[i * hd..][..hd].copy_from_slice(&qg[(2 * i + 1) * hd..][..hd]);
+        }
+        for head in q.chunks_exact_mut(hd) {
+            rms_norm(head, &a.q_norm, c.eps);
+            rope_neox(head, c.rope_dims, pos, c.rope_theta);
+        }
+        for head in k.chunks_exact_mut(hd) {
+            rms_norm(head, &a.k_norm, c.eps);
+            rope_neox(head, c.rope_dims, pos, c.rope_theta);
+        }
+        k_cache.extend_from_slice(&k);
+        v_cache.extend_from_slice(&v);
+
+        let n_pos = pos + 1;
+        let kv_dim = c.n_head_kv * hd;
+        ensure!(
+            k_cache.len() == n_pos * kv_dim,
+            "KV cache out of step with the position"
+        );
+        let group = c.n_head / c.n_head_kv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut out = vec![0.0; c.n_head * hd];
+        let (k_cache, v_cache) = (&*k_cache, &*v_cache);
+        par_rows_by(&mut out, hd, c.n_head * n_pos * hd * 2, |first, o| {
+            let mut scores = vec![0.0f32; n_pos];
+            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
+                let head = first + i;
+                let kv = (head / group) * hd;
+                let q = &q[head * hd..][..hd];
+                for (t, s) in scores.iter_mut().enumerate() {
+                    *s = dot(q, &k_cache[t * kv_dim + kv..][..hd]) * scale;
+                }
+                softmax(&mut scores);
+                o.fill(0.0);
+                for (t, &p) in scores.iter().enumerate() {
+                    for (o, &v) in o.iter_mut().zip(&v_cache[t * kv_dim + kv..][..hd]) {
+                        *o += p * v;
+                    }
+                }
+            }
+        });
+        for (o, g) in out.iter_mut().zip(&gate) {
+            *o *= sigmoid(*g);
+        }
+        Ok(matvec_many(&[(a.wo, &out)])?.remove(0))
+    }
+
+    fn delta_net(
+        &self,
+        d: &DeltaNet,
+        h: &[f32],
+        conv_state: &mut [f32],
+        s: &mut [f32],
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (nk, nv, dk, dv) = (c.ssm_k_heads, c.ssm_v_heads, c.ssm_k_dim, c.ssm_v_dim);
+        let r = nv / nk; // value heads per key head
+        let key_dim = nk * dk;
+
+        // Project to q, k, v (the conv input, in that order), z, and b/a.
+        let (qkv, z, ba) = match d.qkvz {
+            Qkvz::Interleaved(w) => {
+                let [m, ba] = take2(matvec_many(&[(w, h), (d.ba, h)])?);
+                let (qkv, z) = deinterleave_qkvz(&m, nk, dk, r * dv);
+                (qkv, z, ba)
+            }
+            Qkvz::Split { qkv, z } => {
+                let [qkv, z, ba] = take3(matvec_many(&[(qkv, h), (z, h), (d.ba, h)])?);
+                (qkv, z, ba)
+            }
+        };
+
+        let mut mixed = causal_conv_step(&qkv, conv_state, &d.conv, c.conv_kernel);
+        self.normalize_qk(&mut mixed);
+        let (q, rest) = mixed.split_at(key_dim);
+        let (k, v) = rest.split_at(key_dim);
+        let (beta, decay) = self.gates(d, &ba);
+
+        let mut out = vec![0.0; nv * dv];
+        let mut heads: Vec<(&mut [f32], &mut [f32])> = s
+            .chunks_exact_mut(dk * dv)
+            .zip(out.chunks_exact_mut(dv))
+            .collect();
+        par_rows(&mut heads, nv * dk * dv * 4, |first, hs| {
+            for (i, (s, o)) in hs.iter_mut().enumerate() {
+                let hv = first + i;
+                let kh = hv / r;
+                delta_rule_step(
+                    s,
+                    &q[kh * dk..][..dk],
+                    &k[kh * dk..][..dk],
+                    &v[hv * dv..][..dv],
+                    decay[hv],
+                    beta[hv],
+                    o,
+                );
+            }
+        });
+        drop(heads);
+
+        // Gated RMSNorm per value head: norm(o) * silu(z).
+        for (o, z) in out.chunks_exact_mut(dv).zip(z.chunks_exact(dv)) {
+            rms_norm(o, &d.norm, c.eps);
+            for (o, &z) in o.iter_mut().zip(z) {
+                *o *= silu(z);
+            }
+        }
+        Ok(matvec_many(&[(d.out, &out)])?.remove(0))
+    }
+
+    fn moe(&self, l: &Layer, h: &[f32]) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (ff, e) = (c.n_ff_exp, c.n_embd);
+        let [mut probs, sh_g, sh_u] =
+            take3(matvec_many(&[(l.router, h), (l.gate_sh, h), (l.up_sh, h)])?);
+        let routes = self.route(&mut probs);
+        let chosen: Vec<usize> = routes.iter().map(|&(x, _)| x).collect();
+
+        let mut jobs = Vec::with_capacity(2 * chosen.len());
+        for &x in &chosen {
+            jobs.push((l.gate_exps.rows(x * ff, ff), h));
+            jobs.push((l.up_exps.rows(x * ff, ff), h));
+        }
+        let gu = matvec_many(&jobs)?;
+        let acts: Vec<Vec<f32>> = gu
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[g, u]| swiglu(g, u))
+            .collect();
+        let sh_act = swiglu(&sh_g, &sh_u);
+
+        let mut jobs: Vec<(QMat, &[f32])> = chosen
+            .iter()
+            .zip(&acts)
+            .map(|(&x, a)| (l.down_exps.rows(x * e, e), a.as_slice()))
+            .collect();
+        jobs.push((l.down_sh, &sh_act));
+        let outs = matvec_many(&jobs)?;
+
+        let mut y = vec![0.0; e];
+        for (&(_, w), o) in routes.iter().zip(&outs) {
+            for (y, &o) in y.iter_mut().zip(o) {
+                *y += w * o;
+            }
+        }
+        let g = sigmoid(dot(&l.sh_gate, h));
+        for (y, &o) in y.iter_mut().zip(outs.last().expect("shared expert output")) {
+            *y += g * o;
+        }
+        Ok(y)
+    }
+
+    /// L2-normalize the q and k heads of a conv output [q.., k.., v..] in
+    /// place, and scale q by 1/√dk.
+    fn normalize_qk(&self, mixed: &mut [f32]) {
+        let c = &self.cfg;
+        let (dk, key_dim) = (c.ssm_k_dim, c.ssm_k_heads * c.ssm_k_dim);
+        let q_scale = 1.0 / (dk as f32).sqrt();
+        let (q, rest) = mixed.split_at_mut(key_dim);
+        for head in q.chunks_exact_mut(dk) {
+            l2_norm(head, c.eps);
+            head.iter_mut().for_each(|x| *x *= q_scale);
+        }
+        for head in rest[..key_dim].chunks_exact_mut(dk) {
+            l2_norm(head, c.eps);
+        }
+    }
+
+    /// Per value head: the write strength β = σ(b) and the state decay
+    /// exp(A · softplus(a + dt_bias)). `ba` is interleaved per key-head
+    /// group as [b(r), a(r)].
+    fn gates(&self, d: &DeltaNet, ba: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let c = &self.cfg;
+        let (nk, nv) = (c.ssm_k_heads, c.ssm_v_heads);
+        let r = nv / nk;
+        let mut beta = vec![0.0; nv];
+        let mut decay = vec![0.0; nv];
+        for g in 0..nk {
+            for j in 0..r {
+                let hv = g * r + j;
+                beta[hv] = sigmoid(ba[g * 2 * r + j]);
+                let a = ba[g * 2 * r + r + j];
+                decay[hv] = (d.a[hv] * softplus(a + d.dt_bias[hv])).exp();
+            }
+        }
+        (beta, decay)
+    }
+
+    /// Softmax over the router logits, then the top experts with their
+    /// probabilities renormalized to sum to 1.
+    fn route(&self, logits: &mut [f32]) -> Vec<(usize, f32)> {
+        let k = self.cfg.n_expert_used;
+        softmax(logits);
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
+        let total: f32 = order[..k].iter().map(|&i| logits[i]).sum();
+        order[..k].iter().map(|&i| (i, logits[i] / total)).collect()
+    }
+
+    /// Run a prompt through the model and return the logits after its last
+    /// token. Same result as `forward` per token, but the tokens go through
+    /// each layer together: every weight row is decoded once per batch
+    /// instead of once per token, and each expert once for all the tokens
+    /// routed to it.
+    pub fn prefill(&self, state: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "nothing to process");
+        let mut logits = Vec::new();
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            logits = self.forward_batch(state, chunk)?;
+        }
+        Ok(logits)
+    }
+
+    fn forward_batch(&self, state: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (n, e) = (tokens.len(), c.n_embd);
+        let rb = self.embd.row_bytes();
+        let mut x = vec![0.0f32; n * e];
+        for (&tok, x) in tokens.iter().zip(x.chunks_exact_mut(e)) {
+            ensure!(
+                (tok as usize) < self.vocab,
+                "token {tok} outside the vocabulary"
+            );
+            let at = tok as usize * rb;
+            dequantize_into(&self.embd.data[at..at + rb], self.embd.dtype, x)?;
+        }
+        let pos = state.pos;
+
+        for (layer, ls) in self.layers.iter().zip(state.layers.iter_mut()) {
+            let mut h = x.clone();
+            h.chunks_exact_mut(e)
+                .for_each(|h| rms_norm(h, &layer.attn_norm, c.eps));
+            let mixed = match (&layer.mixer, ls) {
+                (Mixer::Attention(a), LayerState::Attention { k, v }) => {
+                    self.attention_batch(a, &h, n, k, v, pos)?
+                }
+                (Mixer::DeltaNet(d), LayerState::DeltaNet { conv, s }) => {
+                    self.delta_net_batch(d, &h, n, conv, s)?
+                }
+                _ => bail!("layer state does not match the layer type"),
+            };
+            add(&mut x, &mixed);
+
+            let mut h = x.clone();
+            h.chunks_exact_mut(e)
+                .for_each(|h| rms_norm(h, &layer.post_norm, c.eps));
+            add(&mut x, &self.moe_batch(layer, &h, n)?);
+        }
+        state.pos += n;
+
+        let mut last = x[(n - 1) * e..].to_vec();
+        rms_norm(&mut last, &self.output_norm, c.eps);
+        Ok(matvec_many(&[(self.output, &last)])?.remove(0))
+    }
+
+    fn attention_batch(
+        &self,
+        a: &Attention,
+        h: &[f32],
+        n: usize,
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        let (q_dim, kv_dim) = (c.n_head * hd, c.n_head_kv * hd);
+        let [qg, mut k, v] = take3(matmul_many(&[(a.wq, h, n), (a.wk, h, n), (a.wv, h, n)])?);
+
+        let mut q = vec![0.0; n * q_dim];
+        let mut gate = vec![0.0; n * q_dim];
+        for t in 0..n {
+            for i in 0..c.n_head {
+                let src = &qg[t * 2 * q_dim + 2 * i * hd..];
+                q[t * q_dim + i * hd..][..hd].copy_from_slice(&src[..hd]);
+                gate[t * q_dim + i * hd..][..hd].copy_from_slice(&src[hd..2 * hd]);
+            }
+            for head in q[t * q_dim..][..q_dim].chunks_exact_mut(hd) {
+                rms_norm(head, &a.q_norm, c.eps);
+                rope_neox(head, c.rope_dims, pos + t, c.rope_theta);
+            }
+            for head in k[t * kv_dim..][..kv_dim].chunks_exact_mut(hd) {
+                rms_norm(head, &a.k_norm, c.eps);
+                rope_neox(head, c.rope_dims, pos + t, c.rope_theta);
+            }
+        }
+        k_cache.extend_from_slice(&k);
+        v_cache.extend_from_slice(&v);
+        ensure!(
+            k_cache.len() == (pos + n) * kv_dim,
+            "KV cache out of step with the position"
+        );
+
+        // Causal attention for every (token, head) pair in parallel.
+        let group = c.n_head / c.n_head_kv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut out = vec![0.0; n * q_dim];
+        let (k_cache, v_cache) = (&*k_cache, &*v_cache);
+        let work = n * c.n_head * (pos + n) * hd * 2;
+        par_rows_by(&mut out, hd, work, |first, o| {
+            let mut scores = Vec::new();
+            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
+                let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
+                let kv = (head / group) * hd;
+                let q = &q[t * q_dim + head * hd..][..hd];
+                scores.clear();
+                scores.extend(
+                    (0..pos + t + 1).map(|p| dot(q, &k_cache[p * kv_dim + kv..][..hd]) * scale),
+                );
+                softmax(&mut scores);
+                o.fill(0.0);
+                for (p, &w) in scores.iter().enumerate() {
+                    for (o, &v) in o.iter_mut().zip(&v_cache[p * kv_dim + kv..][..hd]) {
+                        *o += w * v;
+                    }
+                }
+            }
+        });
+        for (o, g) in out.iter_mut().zip(&gate) {
+            *o *= sigmoid(*g);
+        }
+        Ok(matmul_many(&[(a.wo, &out, n)])?.remove(0))
+    }
+
+    fn delta_net_batch(
+        &self,
+        d: &DeltaNet,
+        h: &[f32],
+        n: usize,
+        conv_state: &mut [f32],
+        s: &mut [f32],
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (nk, nv, dk, dv) = (c.ssm_k_heads, c.ssm_v_heads, c.ssm_k_dim, c.ssm_v_dim);
+        let r = nv / nk;
+        let (key_dim, value_dim, conv_dim) = (nk * dk, nv * dv, c.conv_dim());
+
+        let (qkv, z, ba) = match d.qkvz {
+            Qkvz::Interleaved(w) => {
+                let [m, ba] = take2(matmul_many(&[(w, h, n), (d.ba, h, n)])?);
+                let width = 2 * key_dim + 2 * value_dim;
+                let mut qkv = Vec::with_capacity(n * conv_dim);
+                let mut z = Vec::with_capacity(n * value_dim);
+                for m in m.chunks_exact(width) {
+                    let (a, b) = deinterleave_qkvz(m, nk, dk, r * dv);
+                    qkv.extend(a);
+                    z.extend(b);
+                }
+                (qkv, z, ba)
+            }
+            Qkvz::Split { qkv, z } => {
+                let [qkv, z, ba] = take3(matmul_many(&[(qkv, h, n), (z, h, n), (d.ba, h, n)])?);
+                (qkv, z, ba)
+            }
+        };
+
+        // The conv runs token by token (it carries state); it is cheap.
+        let mut mixed = Vec::with_capacity(n * conv_dim);
+        let mut beta = Vec::with_capacity(n * nv);
+        let mut decay = Vec::with_capacity(n * nv);
+        for t in 0..n {
+            let mut m = causal_conv_step(
+                &qkv[t * conv_dim..][..conv_dim],
+                conv_state,
+                &d.conv,
+                c.conv_kernel,
+            );
+            self.normalize_qk(&mut m);
+            mixed.extend(m);
+            let (b, g) = self.gates(d, &ba[t * 2 * nv..][..2 * nv]);
+            beta.extend(b);
+            decay.extend(g);
+        }
+
+        // The recurrence: value heads in parallel, each over the tokens in
+        // order. Outputs are head-major here.
+        let mut out_hm = vec![0.0; nv * n * dv];
+        let mut heads: Vec<(&mut [f32], &mut [f32])> = s
+            .chunks_exact_mut(dk * dv)
+            .zip(out_hm.chunks_exact_mut(n * dv))
+            .collect();
+        par_rows(&mut heads, n * nv * dk * dv * 4, |first, hs| {
+            for (i, (s, o)) in hs.iter_mut().enumerate() {
+                let hv = first + i;
+                let kh = hv / r;
+                for t in 0..n {
+                    let m = &mixed[t * conv_dim..][..conv_dim];
+                    delta_rule_step(
+                        s,
+                        &m[kh * dk..][..dk],
+                        &m[key_dim + kh * dk..][..dk],
+                        &m[2 * key_dim + hv * dv..][..dv],
+                        decay[t * nv + hv],
+                        beta[t * nv + hv],
+                        &mut o[t * dv..][..dv],
+                    );
+                }
+            }
+        });
+        drop(heads);
+
+        let mut out = vec![0.0; n * value_dim];
+        for t in 0..n {
+            for hv in 0..nv {
+                let o = &mut out[t * value_dim + hv * dv..][..dv];
+                o.copy_from_slice(&out_hm[hv * n * dv + t * dv..][..dv]);
+                rms_norm(o, &d.norm, c.eps);
+                for (o, &z) in o.iter_mut().zip(&z[t * value_dim + hv * dv..][..dv]) {
+                    *o *= silu(z);
+                }
+            }
+        }
+        Ok(matmul_many(&[(d.out, &out, n)])?.remove(0))
+    }
+
+    fn moe_batch(&self, l: &Layer, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (ff, e) = (c.n_ff_exp, c.n_embd);
+        let [mut logits, sh_g, sh_u] = take3(matmul_many(&[
+            (l.router, h, n),
+            (l.gate_sh, h, n),
+            (l.up_sh, h, n),
+        ])?);
+
+        // Group the tokens by the experts they are routed to.
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); c.n_expert];
+        for (t, logits) in logits.chunks_exact_mut(c.n_expert).enumerate() {
+            for (x, w) in self.route(logits) {
+                by_expert[x].push((t, w));
+            }
+        }
+        let used: Vec<usize> = (0..c.n_expert)
+            .filter(|&x| !by_expert[x].is_empty())
+            .collect();
+        let inputs: Vec<Vec<f32>> = used
+            .iter()
+            .map(|&x| {
+                by_expert[x]
+                    .iter()
+                    .flat_map(|&(t, _)| h[t * e..][..e].iter().copied())
+                    .collect()
+            })
+            .collect();
+
+        let mut jobs = Vec::with_capacity(2 * used.len());
+        for (&x, input) in used.iter().zip(&inputs) {
+            let m = by_expert[x].len();
+            jobs.push((l.gate_exps.rows(x * ff, ff), input.as_slice(), m));
+            jobs.push((l.up_exps.rows(x * ff, ff), input.as_slice(), m));
+        }
+        let gu = matmul_many(&jobs)?;
+        let acts: Vec<Vec<f32>> = gu
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[g, u]| swiglu(g, u))
+            .collect();
+        let sh_act = swiglu(&sh_g, &sh_u);
+
+        let mut jobs: Vec<(QMat, &[f32], usize)> = used
+            .iter()
+            .zip(&acts)
+            .map(|(&x, a)| (l.down_exps.rows(x * e, e), a.as_slice(), by_expert[x].len()))
+            .collect();
+        jobs.push((l.down_sh, &sh_act, n));
+        let outs = matmul_many(&jobs)?;
+
+        let mut y = vec![0.0; n * e];
+        for (&x, o) in used.iter().zip(&outs) {
+            for (&(t, w), o) in by_expert[x].iter().zip(o.chunks_exact(e)) {
+                for (y, &o) in y[t * e..][..e].iter_mut().zip(o) {
+                    *y += w * o;
+                }
+            }
+        }
+        let shared = outs.last().expect("shared expert output");
+        for t in 0..n {
+            let g = sigmoid(dot(&l.sh_gate, &h[t * e..][..e]));
+            for (y, &o) in y[t * e..][..e].iter_mut().zip(&shared[t * e..][..e]) {
+                *y += g * o;
+            }
+        }
+        Ok(y)
+    }
+}
+
+/// Split the interleaved `ssm_in` output into the conv input [q.., k.., v..]
+/// and z. Each of the `nk` key-head groups holds [q(dk), k(dk), v(vg), z(vg)].
+fn deinterleave_qkvz(m: &[f32], nk: usize, dk: usize, vg: usize) -> (Vec<f32>, Vec<f32>) {
+    let group = 2 * dk + 2 * vg;
+    let key_dim = nk * dk;
+    let mut qkv = vec![0.0; 2 * key_dim + nk * vg];
+    let mut z = vec![0.0; nk * vg];
+    for (g, src) in m.chunks_exact(group).enumerate() {
+        qkv[g * dk..][..dk].copy_from_slice(&src[..dk]);
+        qkv[key_dim + g * dk..][..dk].copy_from_slice(&src[dk..2 * dk]);
+        qkv[2 * key_dim + g * vg..][..vg].copy_from_slice(&src[2 * dk..2 * dk + vg]);
+        z[g * vg..][..vg].copy_from_slice(&src[2 * dk + vg..]);
+    }
+    (qkv, z)
+}
+
+/// One step of the depthwise causal conv with SiLU. `state` holds the
+/// previous `kernel - 1` inputs, oldest first, and is shifted to include `x`.
+/// Weight `w[ch * kernel + kernel - 1]` multiplies the current input.
+fn causal_conv_step(x: &[f32], state: &mut [f32], w: &[f32], kernel: usize) -> Vec<f32> {
+    let ch = x.len();
+    let past = kernel - 1;
+    let out = (0..ch)
+        .map(|i| {
+            let w = &w[i * kernel..][..kernel];
+            let acc = (0..past).fold(w[past] * x[i], |acc, t| acc + w[t] * state[t * ch + i]);
+            silu(acc)
+        })
+        .collect();
+    if past > 0 {
+        state.copy_within(ch.., 0);
+        state[(past - 1) * ch..].copy_from_slice(x);
+    }
+    out
+}
+
+/// Gated delta rule for one value head: decay the state, write the
+/// correction (v − S·k)·β along k, and read the output with q.
+/// `s` is dk × dv, row i belonging to key dimension i.
+fn delta_rule_step(
+    s: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: f32,
+    beta: f32,
+    out: &mut [f32],
+) {
+    let dv = v.len();
+    let mut kv_mem = vec![0.0f32; dv];
+    for (row, &ki) in s.chunks_exact_mut(dv).zip(k) {
+        for (m, sv) in kv_mem.iter_mut().zip(row.iter_mut()) {
+            *sv *= decay;
+            *m += *sv * ki;
+        }
+    }
+    let delta: Vec<f32> = v
+        .iter()
+        .zip(&kv_mem)
+        .map(|(&v, &m)| (v - m) * beta)
+        .collect();
+    out.fill(0.0);
+    for ((row, &ki), &qi) in s.chunks_exact_mut(dv).zip(k).zip(q) {
+        for ((sv, &d), o) in row.iter_mut().zip(&delta).zip(out.iter_mut()) {
+            *sv += ki * d;
+            *o += *sv * qi;
+        }
+    }
+}
+
+/// Matrix-vector products for several matrices at once, spreading all their
+/// rows over the worker threads in one go. Rows are decoded from the
+/// quantized data one at a time.
+fn matvec_many(jobs: &[(QMat, &[f32])]) -> Result<Vec<Vec<f32>>> {
+    let mut starts = Vec::with_capacity(jobs.len() + 1);
+    let (mut total, mut work, mut max_cols) = (0, 0, 0);
+    for (w, x) in jobs {
+        ensure!(
+            x.len() >= w.cols,
+            "matvec input has {} values, need {}",
+            x.len(),
+            w.cols
+        );
+        starts.push(total);
+        total += w.rows;
+        work += w.rows * w.cols;
+        max_cols = max_cols.max(w.cols);
+    }
+    starts.push(total);
+
+    let prepared: Vec<qdot::Prepared> = jobs
+        .iter()
+        .map(|(w, x)| qdot::Prepared::new(&x[..w.cols]))
+        .collect();
+    let mut flat = vec![0.0f32; total];
+    let error = std::sync::OnceLock::new();
+    par_rows(&mut flat, work, |first, ys| {
+        let mut buf = vec![0.0f32; max_cols];
+        let mut j = starts.partition_point(|&s| s <= first) - 1;
+        for (i, y) in ys.iter_mut().enumerate() {
+            let r = first + i;
+            while r >= starts[j + 1] {
+                j += 1;
+            }
+            let (w, x) = &jobs[j];
+            let rb = w.row_bytes();
+            let row = r - starts[j];
+            let data = &w.data[row * rb..(row + 1) * rb];
+            if let Some(v) = qdot::dot(w.dtype, data, &prepared[j]) {
+                *y = v;
+                continue;
+            }
+            let buf = &mut buf[..w.cols];
+            if let Err(e) = dequantize_into(data, w.dtype, buf) {
+                let _ = error.set(e);
+                return;
+            }
+            *y = dot(buf, &x[..w.cols]);
+        }
+    });
+    if let Some(e) = error.into_inner() {
+        return Err(e);
+    }
+    Ok(starts
+        .windows(2)
+        .map(|s| flat[s[0]..s[1]].to_vec())
+        .collect())
+}
+
+/// Products of several matrices with several inputs each: job `(w, x, n)`
+/// multiplies `w` by `n` token-major vectors in `x` (n × cols). Every weight
+/// row is decoded once and dotted with all `n` vectors. Outputs are
+/// token-major (n × rows).
+fn matmul_many(jobs: &[(QMat, &[f32], usize)]) -> Result<Vec<Vec<f32>>> {
+    let mut work = 0;
+    let mut max_cols = 0;
+    for (w, x, n) in jobs {
+        ensure!(
+            x.len() >= n * w.cols,
+            "matmul input has {} values, need {n} × {}",
+            x.len(),
+            w.cols
+        );
+        work += w.rows * w.cols * n;
+        max_cols = max_cols.max(w.cols);
+    }
+    // Row-major (rows × n) while computing, so each row's results are
+    // contiguous; transposed at the end.
+    let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(w, _, n)| vec![0.0; w.rows * n]).collect();
+    let mut rows: Vec<(usize, usize, &mut [f32])> = Vec::new();
+    for (j, out) in outs.iter_mut().enumerate() {
+        let n = jobs[j].2;
+        if n > 0 {
+            rows.extend(out.chunks_exact_mut(n).enumerate().map(|(r, o)| (j, r, o)));
+        }
+    }
+    // With few inputs, dotting straight from the quantized row is cheaper
+    // than decoding it; with many, decoding once and reusing it wins.
+    let prepared: Vec<Vec<qdot::Prepared>> = jobs
+        .iter()
+        .map(|(w, x, n)| {
+            if *n <= FUSED_MAX_INPUTS && qdot::supports(w.dtype) {
+                (0..*n)
+                    .map(|t| qdot::Prepared::new(&x[t * w.cols..][..w.cols]))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let error = std::sync::OnceLock::new();
+    par_rows(&mut rows, work, |_, rows| {
+        let mut buf = vec![0.0f32; max_cols];
+        for (j, r, o) in rows.iter_mut() {
+            let (w, x, _) = &jobs[*j];
+            let rb = w.row_bytes();
+            let data = &w.data[*r * rb..(*r + 1) * rb];
+            if !prepared[*j].is_empty() {
+                for (o, p) in o.iter_mut().zip(&prepared[*j]) {
+                    *o = qdot::dot(w.dtype, data, p).expect("supported type");
+                }
+                continue;
+            }
+            let buf = &mut buf[..w.cols];
+            if let Err(e) = dequantize_into(data, w.dtype, buf) {
+                let _ = error.set(e);
+                return;
+            }
+            for (t, o) in o.iter_mut().enumerate() {
+                *o = dot(buf, &x[t * w.cols..][..w.cols]);
+            }
+        }
+    });
+    drop(rows);
+    if let Some(e) = error.into_inner() {
+        return Err(e);
+    }
+    Ok(outs
+        .into_iter()
+        .zip(jobs)
+        .map(|(o, (w, _, n))| {
+            let mut t = vec![0.0; o.len()];
+            for (r, row) in o.chunks_exact((*n).max(1)).enumerate().take(w.rows) {
+                for (i, &v) in row.iter().enumerate() {
+                    t[i * w.rows + r] = v;
+                }
+            }
+            t
+        })
+        .collect())
+}
+
+fn take2(v: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
+    v.try_into().expect("two outputs")
+}
+
+fn take3(v: Vec<Vec<f32>>) -> [Vec<f32>; 3] {
+    v.try_into().expect("three outputs")
+}
+
+fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    for (x, &w) in x.iter_mut().zip(w) {
+        *x *= inv * w;
+    }
+}
+
+fn l2_norm(x: &mut [f32], eps: f32) {
+    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+    x.iter_mut().for_each(|v| *v *= inv);
+}
+
+/// NeoX-style RoPE on the first `dims` values: pairs (i, i + dims/2).
+fn rope_neox(x: &mut [f32], dims: usize, pos: usize, theta: f32) {
+    let half = dims / 2;
+    for i in 0..half {
+        let freq = (theta as f64).powf(-2.0 * i as f64 / dims as f64);
+        let (sin, cos) = (pos as f64 * freq).sin_cos();
+        let (sin, cos) = (sin as f32, cos as f32);
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * cos - b * sin;
+        x[i + half] = a * sin + b * cos;
+    }
+}
+
+fn softmax(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    x.iter_mut().for_each(|v| *v /= sum);
+}
+
+fn add(x: &mut [f32], y: &[f32]) {
+    x.iter_mut().zip(y).for_each(|(a, b)| *a += b);
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+fn swiglu(g: &[f32], u: &[f32]) -> Vec<f32> {
+    g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Command-line driver
+// ---------------------------------------------------------------------------
+
+/// What generation produced, for the summary line.
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    pub prefill_secs: f64,
+    pub generated: usize,
+    pub decode_secs: f64,
+}
+
+pub struct Session<'a> {
+    pub model: Qwen3Next<'a>,
+    pub tokenizer: ByteBpeTokenizer,
+    stop: Vec<u32>,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(files: &'a SplitModel) -> Result<Self> {
+        let model = Qwen3Next::load(files)?;
+        let tokenizer = ByteBpeTokenizer::from_metadata(&files.gguf.metadata)?;
+        let mut stop = vec![tokenizer.eos_id];
+        stop.extend(
+            ["<|im_end|>", "<|endoftext|>"]
+                .iter()
+                .filter_map(|t| tokenizer.token_id(t)),
+        );
+        Ok(Self {
+            model,
+            tokenizer,
+            stop,
+        })
+    }
+
+    /// Feed `tokens` and generate until a stop token or `max_tokens`,
+    /// streaming the text to `out`. Returns the generated token ids (without
+    /// the stop token, which is not fed back).
+    pub fn generate(
+        &self,
+        state: &mut State,
+        tokens: &[u32],
+        max_tokens: usize,
+        sampler: &Sampler,
+        out: &mut dyn Write,
+    ) -> Result<(Vec<u32>, GenStats)> {
+        ensure!(!tokens.is_empty(), "nothing to process");
+        let t0 = Instant::now();
+        let mut logits = self.model.prefill(state, tokens)?;
+        let prefill_secs = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let mut history = tokens.to_vec();
+        let mut generated = Vec::new();
+        let mut text = Utf8Stream::default();
+        while generated.len() < max_tokens {
+            sampler.apply_penalties(&mut logits, &history);
+            let next = sampler.sample(&logits);
+            if self.stop.contains(&next) {
+                break;
+            }
+            generated.push(next);
+            history.push(next);
+            write!(out, "{}", text.push(&self.tokenizer.token_bytes(next)))?;
+            out.flush()?;
+            if generated.len() == max_tokens {
+                break;
+            }
+            logits = self
+                .model
+                .forward(state, next, true)?
+                .expect("logits requested");
+        }
+        // A generated token that was not fed back (the last one at the
+        // limit) still has to enter the state for a following turn.
+        if generated.len() == max_tokens {
+            if let Some(&last) = generated.last() {
+                self.model.forward(state, last, false)?;
+            }
+        }
+        let stats = GenStats {
+            prompt_tokens: tokens.len(),
+            prefill_secs,
+            generated: generated.len(),
+            decode_secs: t1.elapsed().as_secs_f64(),
+        };
+        Ok((generated, stats))
+    }
+
+    pub fn feed(&self, state: &mut State, tokens: &[u32]) -> Result<()> {
+        if !tokens.is_empty() {
+            self.model.prefill(state, tokens)?;
+        }
+        Ok(())
+    }
+}
+
+fn chatml_turn(role: &str, text: &str) -> String {
+    format!("<|im_start|>{role}\n{text}<|im_end|>\n")
+}
+
+fn print_stats(s: &GenStats) {
+    println!(
+        "Prompt: {} tokens in {:.1}s ({:.1} tok/s) | Generated: {} tokens in {:.1}s ({:.2} tok/s)",
+        s.prompt_tokens,
+        s.prefill_secs,
+        s.prompt_tokens as f64 / s.prefill_secs.max(1e-9),
+        s.generated,
+        s.decode_secs,
+        s.generated as f64 / s.decode_secs.max(1e-9),
+    );
+}
+
+fn open(path: &std::path::Path) -> Result<SplitModel> {
+    let t0 = Instant::now();
+    let files = SplitModel::open(path)?;
+    println!(
+        "Model: {} ({}, {} file{}, {:.1} GB) opened in {:.1}s",
+        files
+            .gguf
+            .metadata
+            .get("general.name")
+            .and_then(|v| v.as_string())
+            .unwrap_or("unnamed"),
+        ARCH,
+        files.n_files(),
+        if files.n_files() == 1 { "" } else { "s" },
+        files.total_bytes as f64 / 1e9,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(files)
+}
+
+/// `ssd-llm run` for a Qwen3-Next model. The prompt is wrapped in the chat
+/// template unless it already contains `<|im_start|>`.
+pub fn run_prompt(
+    path: &std::path::Path,
+    prompt: &str,
+    max_tokens: usize,
+    sampler: &Sampler,
+) -> Result<()> {
+    let files = open(path)?;
+    let session = Session::new(&files)?;
+    let text = if prompt.contains("<|im_start|>") {
+        prompt.to_string()
+    } else {
+        format!("{}<|im_start|>assistant\n", chatml_turn("user", prompt))
+    };
+    let tokens = session.tokenizer.encode(&text);
+    println!("\nPrompt: {prompt}\n---");
+    let mut state = session.model.new_state();
+    let mut stdout = std::io::stdout();
+    let (_, stats) = session.generate(&mut state, &tokens, max_tokens, sampler, &mut stdout)?;
+    println!("\n---");
+    print_stats(&stats);
+    Ok(())
+}
+
+/// `ssd-llm chat` for a Qwen3-Next model. The recurrent and KV state carries
+/// over between turns, so earlier turns are not recomputed.
+pub fn run_chat(
+    path: &std::path::Path,
+    system: Option<&str>,
+    max_tokens: usize,
+    sampler: &Sampler,
+) -> Result<()> {
+    let files = open(path)?;
+    let session = Session::new(&files)?;
+    let mut state = session.model.new_state();
+    let mut pending = system.map(|s| chatml_turn("system", s)).unwrap_or_default();
+    let newline = session.tokenizer.encode("\n");
+    let im_end = session.tokenizer.encode("<|im_end|>");
+
+    println!("Chat started. Type /quit to exit.\n");
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    loop {
+        print!("> ");
+        stdout.flush()?;
+        let mut line = String::new();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim() == "/quit" || line.trim() == "/exit" {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        pending.push_str(&chatml_turn("user", line));
+        pending.push_str("<|im_start|>assistant\n");
+        let tokens = session.tokenizer.encode(&pending);
+        pending.clear();
+        let (_, stats) = session.generate(&mut state, &tokens, max_tokens, sampler, &mut stdout)?;
+        // Close the assistant turn in the state, as the template would.
+        session.feed(&mut state, &im_end)?;
+        session.feed(&mut state, &newline)?;
+        println!();
+        print_stats(&stats);
+        println!();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn f32_mat(v: &[f32], rows: usize, cols: usize) -> (Vec<u8>, usize, usize) {
+        (v.iter().flat_map(|x| x.to_le_bytes()).collect(), rows, cols)
+    }
+
+    #[test]
+    fn test_matvec_many_matches_per_matrix_products() {
+        let a: Vec<f32> = (0..12).map(|i| i as f32 * 0.5 - 2.0).collect();
+        let b: Vec<f32> = (0..8).map(|i| 1.0 - i as f32 * 0.25).collect();
+        let (da, ra, ca) = f32_mat(&a, 3, 4);
+        let (db, rb, cb) = f32_mat(&b, 4, 2);
+        let qa = QMat {
+            data: &da,
+            dtype: GgmlType::F32,
+            rows: ra,
+            cols: ca,
+        };
+        let qb = QMat {
+            data: &db,
+            dtype: GgmlType::F32,
+            rows: rb,
+            cols: cb,
+        };
+        let xa = [1.0, -1.0, 2.0, 0.5];
+        let xb = [3.0, -2.0];
+        let got = matvec_many(&[(qa, &xa), (qb, &xb), (qa.rows(1, 2), &xa)]).unwrap();
+        let mv = |m: &[f32], x: &[f32], cols: usize| -> Vec<f32> {
+            m.chunks_exact(cols)
+                .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        assert_eq!(got[0], mv(&a, &xa, 4));
+        assert_eq!(got[1], mv(&b, &xb, 2));
+        assert_eq!(got[2], mv(&a[4..], &xa, 4));
+    }
+
+    fn pseudo(i: u64, seed: u64) -> f32 {
+        let h = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .rotate_left(17)
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
+        (h >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    }
+
+    fn tiny_config() -> Config {
+        Config {
+            n_layer: 4,
+            n_embd: 32,
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 8,
+            rope_dims: 4,
+            rope_theta: 10000.0,
+            eps: 1e-6,
+            n_expert: 8,
+            n_expert_used: 3,
+            n_ff_exp: 16,
+            n_ff_shexp: 12,
+            conv_kernel: 4,
+            ssm_k_heads: 2,
+            ssm_v_heads: 4,
+            ssm_k_dim: 8,
+            ssm_v_dim: 6,
+            full_attn_interval: 2,
+        }
+    }
+
+    /// Random F32 tensors with the names and shapes of a Qwen3-Next GGUF.
+    fn tiny_tensors(
+        c: &Config,
+        vocab: usize,
+        interleaved: bool,
+    ) -> HashMap<String, (Vec<u64>, Vec<u8>)> {
+        let mut m = HashMap::new();
+        let mut seed = 0;
+        let mut put = |name: String, dims: &[usize], offset: f32, scale: f32| {
+            seed += 1;
+            let n: usize = dims.iter().product();
+            let data = (0..n as u64)
+                .flat_map(|i| (offset + scale * pseudo(i, seed)).to_le_bytes())
+                .collect();
+            m.insert(name, (dims.iter().map(|&d| d as u64).collect(), data));
+        };
+        let e = c.n_embd;
+        let (kd, vd) = (c.ssm_k_heads * c.ssm_k_dim, c.ssm_v_heads * c.ssm_v_dim);
+        let (qd, kvd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+        put("token_embd.weight".into(), &[e, vocab], 0.0, 2.0);
+        put("output_norm.weight".into(), &[e], 1.0, 0.4);
+        put("output.weight".into(), &[e, vocab], 0.0, 1.0);
+        for il in 0..c.n_layer {
+            let n = |s: &str| format!("blk.{il}.{s}");
+            put(n("attn_norm.weight"), &[e], 1.0, 0.4);
+            put(n("post_attention_norm.weight"), &[e], 1.0, 0.4);
+            put(n("ffn_gate_inp.weight"), &[e, c.n_expert], 0.0, 1.0);
+            put(
+                n("ffn_gate_exps.weight"),
+                &[e, c.n_ff_exp, c.n_expert],
+                0.0,
+                0.6,
+            );
+            put(
+                n("ffn_up_exps.weight"),
+                &[e, c.n_ff_exp, c.n_expert],
+                0.0,
+                0.6,
+            );
+            put(
+                n("ffn_down_exps.weight"),
+                &[c.n_ff_exp, e, c.n_expert],
+                0.0,
+                0.6,
+            );
+            put(n("ffn_gate_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
+            put(n("ffn_up_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
+            put(n("ffn_down_shexp.weight"), &[c.n_ff_shexp, e], 0.0, 0.6);
+            put(n("ffn_gate_inp_shexp.weight"), &[e], 0.0, 0.6);
+            if c.is_recurrent(il) {
+                if interleaved {
+                    put(n("ssm_in.weight"), &[e, 2 * kd + 2 * vd], 0.0, 0.8);
+                } else {
+                    put(n("attn_qkv.weight"), &[e, 2 * kd + vd], 0.0, 0.8);
+                    put(n("attn_gate.weight"), &[e, vd], 0.0, 0.8);
+                }
+                put(n("ssm_ba.weight"), &[e, 2 * c.ssm_v_heads], 0.0, 0.8);
+                put(
+                    n("ssm_conv1d.weight"),
+                    &[c.conv_kernel, c.conv_dim()],
+                    0.0,
+                    1.0,
+                );
+                put(n("ssm_dt.bias"), &[c.ssm_v_heads], 0.0, 2.0);
+                put(n("ssm_a"), &[c.ssm_v_heads], -0.6, 0.8);
+                put(n("ssm_norm.weight"), &[c.ssm_v_dim], 1.0, 0.4);
+                put(n("ssm_out.weight"), &[vd, e], 0.0, 0.6);
+            } else {
+                put(n("attn_q.weight"), &[e, 2 * qd], 0.0, 0.6);
+                put(n("attn_k.weight"), &[e, kvd], 0.0, 0.6);
+                put(n("attn_v.weight"), &[e, kvd], 0.0, 0.6);
+                put(n("attn_output.weight"), &[qd, e], 0.0, 0.6);
+                put(n("attn_q_norm.weight"), &[c.head_dim], 1.0, 0.4);
+                put(n("attn_k_norm.weight"), &[c.head_dim], 1.0, 0.4);
+            }
+        }
+        m
+    }
+
+    fn tiny_model(tensors: &HashMap<String, (Vec<u64>, Vec<u8>)>) -> Qwen3Next<'_> {
+        Qwen3Next::build(tiny_config(), |name| {
+            tensors.get(name).map(|(dims, data)| TensorRef {
+                dtype: GgmlType::F32,
+                dims,
+                data,
+            })
+        })
+        .unwrap()
+    }
+
+    fn assert_close(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= 1e-4 * scale, "mismatch at {i}: {g} vs {w}");
+        }
+    }
+
+    /// The batched prefill (in two chunks, so the second continues from
+    /// cached state) must match running the tokens one at a time, and
+    /// decoding must continue identically from both states.
+    #[test]
+    fn test_prefill_matches_token_by_token() {
+        for interleaved in [true, false] {
+            let tensors = tiny_tensors(&tiny_config(), 50, interleaved);
+            let model = tiny_model(&tensors);
+            let prompt = [3u32, 17, 42, 8, 8, 25, 1, 49, 30];
+
+            let mut a = model.new_state();
+            let mut want = Vec::new();
+            for (i, &t) in prompt.iter().enumerate() {
+                if let Some(l) = model.forward(&mut a, t, i + 1 == prompt.len()).unwrap() {
+                    want = l;
+                }
+            }
+            let mut b = model.new_state();
+            model.prefill(&mut b, &prompt[..4]).unwrap();
+            let got = model.prefill(&mut b, &prompt[4..]).unwrap();
+            assert_close(&got, &want);
+            assert_eq!(a.pos, b.pos);
+
+            for t in [11, 0, 33] {
+                let la = model.forward(&mut a, t, true).unwrap().unwrap();
+                let lb = model.forward(&mut b, t, true).unwrap().unwrap();
+                assert_close(&lb, &la);
+            }
+        }
+    }
+
+    /// Logits must actually depend on earlier tokens through both the
+    /// recurrent and the attention layers (guards against a state that is
+    /// silently never read).
+    #[test]
+    fn test_context_changes_the_prediction() {
+        let tensors = tiny_tensors(&tiny_config(), 50, true);
+        let model = tiny_model(&tensors);
+        let mut a = model.new_state();
+        let mut b = model.new_state();
+        let la = model.prefill(&mut a, &[5, 9, 12]).unwrap();
+        let lb = model.prefill(&mut b, &[40, 2, 12]).unwrap();
+        let diff: f32 = la.iter().zip(&lb).map(|(x, y)| (x - y).abs()).sum();
+        assert!(
+            diff > 1e-3,
+            "same last token, different context, same logits"
+        );
+    }
+
+    #[test]
+    fn test_deinterleave_qkvz_layout() {
+        // 2 groups, dk = 2, vg = 3: group g = [q q k k v v v z z z]
+        let m: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let (qkv, z) = deinterleave_qkvz(&m, 2, 2, 3);
+        assert_eq!(
+            qkv,
+            [0., 1., 10., 11., 2., 3., 12., 13., 4., 5., 6., 14., 15., 16.]
+        );
+        assert_eq!(z, [7., 8., 9., 17., 18., 19.]);
+    }
+
+    #[test]
+    fn test_causal_conv_step_matches_full_convolution() {
+        // 2 channels, kernel 3; feed 4 steps and compare with the direct sum.
+        let w = [0.5, -1.0, 2.0, 1.0, 0.25, -0.5];
+        let xs = [[1.0, 2.0], [3.0, -1.0], [0.5, 0.5], [-2.0, 4.0]];
+        let mut state = vec![0.0; 2 * 2];
+        for (t, x) in xs.iter().enumerate() {
+            let got = causal_conv_step(x, &mut state, &w, 3);
+            for ch in 0..2 {
+                let mut acc = 0.0;
+                for j in 0..3 {
+                    // input at time t - 2 + j, zero before the start
+                    let ti = t as isize - 2 + j as isize;
+                    if ti >= 0 {
+                        acc += w[ch * 3 + j] * xs[ti as usize][ch];
+                    }
+                }
+                assert!((got[ch] - silu(acc)).abs() < 1e-6, "t={t} ch={ch}");
+            }
+        }
+    }
+
+    /// The fused step must equal the textbook update
+    /// S ← S·decay;  S ← S + k ⊗ ((v − Sᵀk)·β);  o = Sᵀq.
+    #[test]
+    fn test_delta_rule_step_matches_reference() {
+        let (dk, dv) = (3, 2);
+        let mut s: Vec<f32> = (0..dk * dv).map(|i| 0.1 * i as f32 - 0.2).collect();
+        let s0 = s.clone();
+        let (q, k, v) = ([0.3, -0.5, 0.8], [0.6, 0.1, -0.7], [1.5, -0.5]);
+        let (decay, beta) = (0.9, 0.4);
+        let mut out = vec![0.0; dv];
+        delta_rule_step(&mut s, &q, &k, &v, decay, beta, &mut out);
+
+        let mut r: Vec<f32> = s0.iter().map(|x| x * decay).collect();
+        let kv: Vec<f32> = (0..dv)
+            .map(|j| (0..dk).map(|i| r[i * dv + j] * k[i]).sum())
+            .collect();
+        for i in 0..dk {
+            for j in 0..dv {
+                r[i * dv + j] += k[i] * (v[j] - kv[j]) * beta;
+            }
+        }
+        let o: Vec<f32> = (0..dv)
+            .map(|j| (0..dk).map(|i| r[i * dv + j] * q[i]).sum())
+            .collect();
+        for (a, b) in s.iter().zip(&r).chain(out.iter().zip(&o)) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn test_rope_neox_rotates_only_leading_dims() {
+        let mut x: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
+        let orig = x.clone();
+        rope_neox(&mut x, 4, 0, 10000.0);
+        assert_eq!(x, orig, "position 0 is the identity");
+        rope_neox(&mut x, 4, 7, 10000.0);
+        assert_eq!(&x[4..], &orig[4..], "dims past rope_dims untouched");
+        // Pairs (0,2) and (1,3) keep their length.
+        for (i, j) in [(0, 2), (1, 3)] {
+            let before = orig[i].hypot(orig[j]);
+            assert!((x[i].hypot(x[j]) - before).abs() < 1e-5);
+        }
+        // Pair 0 rotates by exactly pos radians (frequency 1).
+        let angle = x[2].atan2(x[0]) - orig[2].atan2(orig[0]);
+        let wrapped = (angle - 7.0).rem_euclid(std::f32::consts::TAU);
+        assert!(wrapped < 1e-4 || wrapped > std::f32::consts::TAU - 1e-4);
+    }
+}
