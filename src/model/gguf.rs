@@ -44,6 +44,7 @@ pub enum GgmlType {
     F64 = 28,
     IQ1M = 29,
     BF16 = 30,
+    Q2_0 = 42,
     Unknown(u32),
 }
 
@@ -79,6 +80,7 @@ impl GgmlType {
             28 => Self::F64,
             29 => Self::IQ1M,
             30 => Self::BF16,
+            42 => Self::Q2_0,
             x => Self::Unknown(x),
         }
     }
@@ -101,6 +103,7 @@ impl GgmlType {
             Self::IQ2XS => 256,
             Self::IQ2S => 256,
             Self::IQ1S | Self::IQ1M => 256,
+            Self::Q2_0 => 64,
             _ => 32, // sensible default
         }
     }
@@ -132,6 +135,7 @@ impl GgmlType {
             Self::IQ2S => 2 + 256 / 4 + 256 / 32 + 256 / 32, // f16 d + qs[64] + qh[8] + scales[8] = 82
             Self::IQ1S => 2 + 256 / 8 + 256 / 16,
             Self::IQ1M => 256 / 8 + 256 / 16 + 256 / 32,
+            Self::Q2_0 => 2 + 64 / 4, // f16 d + 2-bit quants = 18
             Self::I64 | Self::F64 => 8,
             _ => 2, // fallback
         }

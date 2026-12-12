@@ -49,13 +49,42 @@ pub fn dequantize_into(data: &[u8], dtype: GgmlType, out: &mut [f32]) -> Result<
         n_blocks * size
     );
     // Blocks are independent: large tensors are decoded on several threads.
+    // Plain float types are converted in one tight loop per chunk rather
+    // than one call per value.
+    let floats = float_decoder(dtype);
     crate::parallel::par_rows_by(out, block, n_elements * 4, |first, dst| {
         let src = &data[first * size..];
+        if let Some(convert) = floats {
+            convert(&src[..dst.len() * size], dst);
+            return;
+        }
         for (src, dst) in src.chunks_exact(size).zip(dst.chunks_exact_mut(block)) {
             decode(src, dst);
         }
     });
     Ok(())
+}
+
+/// Converts a run of F32, F16 or BF16 values.
+fn float_decoder(dtype: GgmlType) -> Option<BlockDecoder> {
+    Some(match dtype {
+        GgmlType::F32 => |b, o| {
+            for (o, b) in o.iter_mut().zip(b.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*b);
+            }
+        },
+        GgmlType::F16 => |b, o| {
+            for (o, b) in o.iter_mut().zip(b.as_chunks::<2>().0) {
+                *o = half::f16::from_bits(u16::from_le_bytes(*b)).to_f32();
+            }
+        },
+        GgmlType::BF16 => |b, o| {
+            for (o, b) in o.iter_mut().zip(b.as_chunks::<2>().0) {
+                *o = f32::from_bits((u16::from_le_bytes(*b) as u32) << 16);
+            }
+        },
+        _ => return None,
+    })
 }
 
 /// Bytes occupied by `n_elements` values of `dtype` (a whole number of blocks).
@@ -77,6 +106,7 @@ fn block_decoder(dtype: GgmlType) -> Result<BlockDecoder> {
         GgmlType::Q5_0 => block_q5_0,
         GgmlType::Q5_1 => block_q5_1,
         GgmlType::Q8_0 => block_q8_0,
+        GgmlType::Q2_0 => block_q2_0,
         GgmlType::Q2K => block_q2_k,
         GgmlType::Q3K => block_q3_k,
         GgmlType::Q4K => block_q4_k,
@@ -105,6 +135,16 @@ fn block_q8_k(b: &[u8], y: &mut [f32]) {
     let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     for j in 0..256 {
         y[j] = (b[4 + j] as i8) as f32 * d;
+    }
+}
+
+/// Q2_0 (18 B, 64 elements): d (f16), qs[16] with four 2-bit codes per
+/// byte, lowest bits first. y = (q - 1) * d, so codes mean -1, 0, +1, +2.
+fn block_q2_0(b: &[u8], y: &mut [f32]) {
+    let d = f16(b, 0);
+    for (j, y) in y.iter_mut().enumerate().take(64) {
+        let q = (b[2 + j / 4] >> ((j % 4) * 2)) & 0x03;
+        *y = (q as i32 - 1) as f32 * d;
     }
 }
 
@@ -564,6 +604,47 @@ mod tests {
             let t = ggml_type(name);
             assert_eq!((t.block_size(), t.type_size()), (block, size), "{name}");
         }
+    }
+
+    #[test]
+    fn test_float_types_convert_every_value() {
+        // Integers in -128..128 times powers of two: at most 8 significant
+        // bits, exact in all three types.
+        let want: Vec<f32> = (0..1000)
+            .map(|i| ((i % 256) as f32 - 128.0) * 2f32.powi(i / 256 - 2))
+            .collect();
+        let f32s: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f16s: Vec<u8> = want
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        let bf16s: Vec<u8> = want
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        for (dtype, data) in [
+            (GgmlType::F32, &f32s),
+            (GgmlType::F16, &f16s),
+            (GgmlType::BF16, &bf16s),
+        ] {
+            assert_eq!(dequantize(data, dtype, 1000).unwrap(), want, "{dtype:?}");
+            // A part, as a matrix row is decoded.
+            assert_eq!(dequantize(data, dtype, 7).unwrap(), want[..7], "{dtype:?}");
+        }
+    }
+
+    #[test]
+    fn test_q2_0_codes_low_bits_first() {
+        // d = 2.0; byte 0xE4 = 0b11_10_01_00 holds codes 0, 1, 2, 3 for
+        // elements 0..4, which mean -1, 0, +1, +2.
+        let mut b = vec![0x00, 0x40];
+        b.extend([0xE4u8; 15]);
+        b.push(0x1B); // reversed: codes 3, 2, 1, 0
+        let y = dequantize(&b, GgmlType::Q2_0, 64).unwrap();
+        assert_eq!(GgmlType::Q2_0.type_size(), 18);
+        assert_eq!(&y[..4], &[-2.0, 0.0, 2.0, 4.0]);
+        assert_eq!(&y[56..60], &[-2.0, 0.0, 2.0, 4.0]);
+        assert_eq!(&y[60..], &[4.0, 2.0, 0.0, -2.0]);
     }
 
     #[test]

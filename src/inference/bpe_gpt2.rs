@@ -24,11 +24,20 @@ pub struct ByteBpeTokenizer {
     byte_to_id: [u32; 256],
     char_to_byte: HashMap<char, u8>,
     pub eos_id: u32,
+    pre: PreTokenizer,
+}
+
+/// How text is split into words before BPE.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreTokenizer {
+    Qwen2,
+    /// Qwen3.5's rule: Qwen2's, with combining marks counted as letters.
+    Qwen35,
 }
 
 impl ByteBpeTokenizer {
-    /// Build from GGUF tokenizer metadata. Only the `qwen2` pre-tokenizer is
-    /// implemented.
+    /// Build from GGUF tokenizer metadata. The `qwen2` and `qwen35`
+    /// pre-tokenizers are implemented.
     pub fn from_metadata(meta: &HashMap<String, MetadataValue>) -> Result<Self> {
         let model = meta.get("tokenizer.ggml.model").and_then(|v| v.as_string());
         if model != Some("gpt2") {
@@ -38,9 +47,11 @@ impl ByteBpeTokenizer {
             .get("tokenizer.ggml.pre")
             .and_then(|v| v.as_string())
             .unwrap_or("default");
-        if pre != "qwen2" {
-            bail!("pre-tokenizer '{pre}' is not supported (only qwen2)");
-        }
+        let pre = match pre {
+            "qwen2" => PreTokenizer::Qwen2,
+            "qwen35" => PreTokenizer::Qwen35,
+            _ => bail!("pre-tokenizer '{pre}' is not supported (only qwen2 and qwen35)"),
+        };
         let strings = |key: &str| -> Result<Vec<String>> {
             match meta.get(key) {
                 Some(MetadataValue::Array(a)) => Ok(a
@@ -60,7 +71,9 @@ impl ByteBpeTokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32())
             .context("GGUF metadata has no tokenizer.ggml.eos_token_id")?;
-        Self::new(tokens, &types, &merges, eos_id)
+        let mut tok = Self::new(tokens, &types, &merges, eos_id)?;
+        tok.pre = pre;
+        Ok(tok)
     }
 
     fn new(tokens: Vec<String>, types: &[i64], merges: &[String], eos_id: u32) -> Result<Self> {
@@ -122,6 +135,7 @@ impl ByteBpeTokenizer {
             byte_to_id,
             char_to_byte,
             eos_id,
+            pre: PreTokenizer::Qwen2,
         })
     }
 
@@ -158,7 +172,11 @@ impl ByteBpeTokenizer {
                 Some((at, len, id)) => (&rest[..at], Some((len, id, at))),
                 None => (rest, None),
             };
-            for piece in split_qwen2(plain) {
+            let pieces = match self.pre {
+                PreTokenizer::Qwen2 => split_qwen2(plain),
+                PreTokenizer::Qwen35 => split_qwen35(plain),
+            };
+            for piece in pieces {
                 self.bpe(piece.as_bytes(), &mut ids);
             }
             match special {
@@ -273,10 +291,23 @@ fn byte_to_char_table() -> [char; 256] {
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 /// (the regex needs look-ahead, which the `regex` crate lacks).
 pub fn split_qwen2(text: &str) -> Vec<&str> {
+    split_words(text, false)
+}
+
+/// Qwen3.5 pre-tokenizer (llama.cpp `qwen35`):
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+/// which differs from Qwen2's only in treating combining marks as letters.
+pub fn split_qwen35(text: &str) -> Vec<&str> {
+    split_words(text, true)
+}
+
+fn split_words(text: &str, marks_are_letters: bool) -> Vec<&str> {
     let cps: Vec<(usize, char)> = text.char_indices().collect();
     let n = cps.len();
     let get = |i: usize| cps.get(i).map(|&(_, c)| c);
-    let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let letter = |c: Option<char>| {
+        c.is_some_and(|c| c.is_alphabetic() || (marks_are_letters && is_combining_mark(c)))
+    };
     let number = |c: Option<char>| c.is_some_and(char::is_numeric);
     let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
     let other = |c: Option<char>| c.is_some() && !(space(c) || letter(c) || number(c));
@@ -374,6 +405,86 @@ pub fn split_qwen2(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Whether `c` is a combining mark (Unicode category M) that `char::is_alphabetic`
+/// does not already cover. Rust's standard library has no general-category
+/// lookup, so this lists the mark ranges of the common scripts; marks of
+/// rarer scripts count as punctuation, which only changes how such text is
+/// split into tokens.
+fn is_combining_mark(c: char) -> bool {
+    const RANGES: &[(u32, u32)] = &[
+        (0x0300, 0x036F), // combining diacritical marks
+        (0x0483, 0x0489), // Cyrillic
+        (0x0591, 0x05BD), // Hebrew points
+        (0x05BF, 0x05BF),
+        (0x05C1, 0x05C2),
+        (0x05C4, 0x05C5),
+        (0x05C7, 0x05C7),
+        (0x0610, 0x061A), // Arabic
+        (0x064B, 0x065F),
+        (0x0670, 0x0670),
+        (0x06D6, 0x06DC),
+        (0x06DF, 0x06E4),
+        (0x06E7, 0x06E8),
+        (0x06EA, 0x06ED),
+        (0x0900, 0x0903), // Devanagari .. Malayalam signs, viramas, nuktas
+        (0x093A, 0x093C),
+        (0x093E, 0x094F),
+        (0x0951, 0x0957),
+        (0x0962, 0x0963),
+        (0x0981, 0x0983),
+        (0x09BC, 0x09BC),
+        (0x09BE, 0x09CD),
+        (0x09D7, 0x09D7),
+        (0x09E2, 0x09E3),
+        (0x0A01, 0x0A03),
+        (0x0A3C, 0x0A51),
+        (0x0A70, 0x0A71),
+        (0x0A75, 0x0A75),
+        (0x0A81, 0x0A83),
+        (0x0ABC, 0x0ABC),
+        (0x0ABE, 0x0ACD),
+        (0x0AE2, 0x0AE3),
+        (0x0B01, 0x0B03),
+        (0x0B3C, 0x0B3C),
+        (0x0B3E, 0x0B57),
+        (0x0B62, 0x0B63),
+        (0x0B82, 0x0B82),
+        (0x0BBE, 0x0BCD),
+        (0x0BD7, 0x0BD7),
+        (0x0C00, 0x0C04),
+        (0x0C3E, 0x0C56),
+        (0x0C62, 0x0C63),
+        (0x0C81, 0x0C83),
+        (0x0CBC, 0x0CBC),
+        (0x0CBE, 0x0CD6),
+        (0x0CE2, 0x0CE3),
+        (0x0D00, 0x0D03),
+        (0x0D3B, 0x0D3C),
+        (0x0D3E, 0x0D4D),
+        (0x0D57, 0x0D57),
+        (0x0D62, 0x0D63),
+        (0x0E31, 0x0E31), // Thai
+        (0x0E34, 0x0E3A),
+        (0x0E47, 0x0E4E),
+        (0x0EB1, 0x0EB1), // Lao
+        (0x0EB4, 0x0EBC),
+        (0x0EC8, 0x0ECE),
+        (0x0F18, 0x0F19), // Tibetan
+        (0x0F35, 0x0F39),
+        (0x0F71, 0x0F84),
+        (0x1AB0, 0x1AFF), // combining diacritical marks extended
+        (0x1DC0, 0x1DFF), // .. supplement
+        (0x20D0, 0x20FF), // .. for symbols
+        (0x302A, 0x302F), // CJK tone marks
+        (0x3099, 0x309A), // kana voicing marks
+        (0xFE00, 0xFE0F), // variation selectors
+        (0xFE20, 0xFE2F), // combining half marks
+        (0xE0100, 0xE01EF),
+    ];
+    let c = c as u32;
+    RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +517,28 @@ mod tests {
         ];
         for (text, want) in cases {
             assert_eq!(split_qwen2(text), *want, "splitting {text:?}");
+        }
+    }
+
+    #[test]
+    fn test_split_qwen35_keeps_combining_marks_in_words() {
+        // e + U+0301 (combining acute) is one word for qwen35; qwen2 splits
+        // the mark off as punctuation.
+        let text = "cafe\u{301} ok";
+        assert_eq!(split_qwen35(text), ["cafe\u{301}", " ok"]);
+        assert_eq!(split_qwen2(text), ["cafe", "\u{301}", " ok"]);
+        // A leading mark starts a word, and like a letter it takes one
+        // preceding punctuation character as the optional prefix.
+        assert_eq!(split_qwen35("\u{301}a!\u{301}"), ["\u{301}a", "!\u{301}"]);
+        // Everything else splits as qwen2 does.
+        for text in [
+            "Hello world",
+            "I'm here, they'LL go",
+            "x = 123;",
+            "line1\n\n  next",
+            "héllo 世界",
+        ] {
+            assert_eq!(split_qwen35(text), split_qwen2(text), "splitting {text:?}");
         }
     }
 
