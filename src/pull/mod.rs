@@ -207,27 +207,120 @@ pub fn default_model_dir() -> PathBuf {
     PathBuf::from(DEFAULT_MODEL_DIR)
 }
 
-/// List locally downloaded models
-pub fn list_local_models(dir: &Path) -> Result<Vec<(String, u64)>> {
-    let mut models = Vec::new();
-    if !dir.exists() {
-        return Ok(models);
+/// A model found by [`list_local_models`]: one GGUF file, or all the parts
+/// of a model split across several (`name-00001-of-00003.gguf`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModel {
+    /// The file to open: the model's file, or its first part.
+    pub path: PathBuf,
+    /// `path` relative to the scanned folder, with `/` separators.
+    pub name: String,
+    /// Combined size of the files found.
+    pub size: u64,
+    /// Files found, of how many the model consists of (1 for one file).
+    pub parts_found: usize,
+    pub parts_total: usize,
+}
+
+impl LocalModel {
+    pub fn is_complete(&self) -> bool {
+        self.parts_found == self.parts_total
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let size = fs::metadata(&path)?.len();
-            models.push((name, size));
+}
+
+/// Subfolders deeper than this are not searched.
+const MAX_SCAN_DEPTH: usize = 4;
+
+/// The GGUF models in `dir` and its subfolders (hidden folders skipped),
+/// sorted by name. The parts of a split model are listed once, by the first
+/// part, with their combined size.
+pub fn list_local_models(dir: &Path) -> Result<Vec<LocalModel>> {
+    let mut files = Vec::new();
+    if dir.exists() {
+        collect_gguf(dir, 0, &mut files)?;
+    }
+    let mut models: Vec<LocalModel> = Vec::new();
+    let mut split: std::collections::BTreeMap<(PathBuf, String, usize), (u64, usize)> =
+        Default::default();
+    for (path, size) in files {
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        match split_part(&file_name) {
+            Some((prefix, _, count)) => {
+                let parent = path.parent().unwrap_or(dir).to_path_buf();
+                let e = split
+                    .entry((parent, prefix.to_string(), count))
+                    .or_default();
+                e.0 += size;
+                e.1 += 1;
+            }
+            None => models.push(LocalModel {
+                name: relative_name(dir, &path),
+                path,
+                size,
+                parts_found: 1,
+                parts_total: 1,
+            }),
         }
     }
-    models.sort();
+    for ((parent, prefix, count), (size, found)) in split {
+        let path = parent.join(format!("{prefix}-00001-of-{count:05}.gguf"));
+        models.push(LocalModel {
+            name: relative_name(dir, &path),
+            path,
+            size,
+            parts_found: found,
+            parts_total: count,
+        });
+    }
+    models.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(models)
+}
+
+fn collect_gguf(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if !hidden && depth < MAX_SCAN_DEPTH {
+                collect_gguf(&path, depth + 1, out)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            out.push((path, entry.metadata()?.len()));
+        }
+    }
+    Ok(())
+}
+
+/// `(prefix, index, count)` for a split model's file name
+/// `<prefix>-<index:05>-of-<count:05>.gguf`.
+fn split_part(file_name: &str) -> Option<(&str, usize, usize)> {
+    let stem = file_name
+        .strip_suffix(".gguf")
+        .or_else(|| file_name.strip_suffix(".GGUF"))?;
+    let (left, count) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = left.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if prefix.is_empty() || !digits(index) || !digits(count) {
+        return None;
+    }
+    let (index, count) = (index.parse().ok()?, count.parse().ok()?);
+    (1..=count)
+        .contains(&index)
+        .then_some((prefix, index, count))
+}
+
+fn relative_name(dir: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
@@ -287,5 +380,65 @@ mod tests {
         let dir = std::env::temp_dir().join("ssd-llm-test-empty-dir");
         let models = list_local_models(&dir).unwrap();
         assert!(models.is_empty());
+    }
+
+    #[test]
+    fn test_split_part_parses_only_split_names() {
+        assert_eq!(
+            split_part("Qwen3-Coder-Next-Q4_K_M-00002-of-00004.gguf"),
+            Some(("Qwen3-Coder-Next-Q4_K_M", 2, 4))
+        );
+        for name in [
+            "llama-2-7b.Q4_0.gguf",
+            "m-1-of-2.gguf",
+            "m-00003-of-00002.gguf",
+            "m-00000-of-00002.gguf",
+            "-00001-of-00002.gguf",
+            "m-00001-of-00002.bin",
+        ] {
+            assert_eq!(split_part(name), None, "{name}");
+        }
+    }
+
+    /// Files in subfolders are found, a split model is listed once by its
+    /// first part with the size of all its parts, a missing part shows as
+    /// incomplete, and hidden folders and other files are skipped.
+    #[test]
+    fn test_list_local_models_finds_subfolders_and_groups_parts() {
+        let dir = std::env::temp_dir().join(format!("ssd-llm-test-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |rel: &str, len: usize| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![0u8; len]).unwrap();
+        };
+        write("tiny.gguf", 10);
+        write("big/Big-Q4-00001-of-00002.gguf", 100);
+        write("big/Big-Q4-00002-of-00002.gguf", 50);
+        write("half/Half-00002-of-00003.gguf", 7);
+        write("half/Half-00003-of-00003.gguf", 8);
+        write(".cache/hidden.gguf", 1);
+        write("notes.txt", 1);
+        write("big/Big-Q4-00001-of-00002.gguf.part", 1);
+
+        let models = list_local_models(&dir).unwrap();
+        let summary: Vec<(&str, u64, usize, usize)> = models
+            .iter()
+            .map(|m| (m.name.as_str(), m.size, m.parts_found, m.parts_total))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("big/Big-Q4-00001-of-00002.gguf", 150, 2, 2),
+                ("half/Half-00001-of-00003.gguf", 15, 2, 3),
+                ("tiny.gguf", 10, 1, 1),
+            ]
+        );
+        assert_eq!(
+            models[0].path,
+            dir.join("big").join("Big-Q4-00001-of-00002.gguf")
+        );
+        assert!(models[0].is_complete() && !models[1].is_complete());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

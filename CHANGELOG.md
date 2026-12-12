@@ -48,6 +48,7 @@
 
 ### Fixed
 
+- **`ssd-llm models` lists every model it can find.** It used to list only `.gguf` files directly in the model folder. It now also searches subfolders, lists a model split across several files once (by the first file, with the total size, and marked incomplete if parts are missing), lists the models Ollama has downloaded by name, and shows each model's architecture, marking the ones ssd-llm can't run. Paths are printed ready to pass to `run`.
 - **Models of an unsupported architecture are refused.** `run`, `chat`, `serve`, `perplexity` and `--draft-model` used to run any GGUF through the Llama code, which for other architectures (e.g. Gemma, Nemotron, BERT) produced nonsense. They now stop with an error naming the model's architecture and the supported ones (`llama`, which Mistral, Mixtral and TinyLlama files declare, and the Qwen3-Next family where the command supports it). `info` still opens any GGUF.
 - **`serve` ignored request bodies sent with a lowercase `content-length` header**, as Node's fetch sends it. Header names are now matched case-insensitively.
 - **`serve` cut prompts off at the first escaped quote.** Request strings and chat messages are now read with a JSON parser, so `\"`, `\n` and other escapes arrive decoded. Before, a prompt containing `print(\"hi\")` ended at `print(`, and `\n` reached the model as a backslash and an `n`.
