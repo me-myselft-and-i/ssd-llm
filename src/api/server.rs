@@ -245,13 +245,14 @@ impl ApiServer {
         let gguf = GgufFile::open(&self.config.model_path)?;
         let streamer = SsdStreamer::new(&self.config.model_path, self.config.memory_budget)?;
         let cache = LayerCache::new(self.config.memory_budget);
-        let qwen = if gguf.architecture() == qwen3next::ARCH {
+        let qwen = if qwen3next::supports_arch(gguf.architecture()) {
             // The session borrows the mapped files for as long as the server
             // runs, which is the rest of the process.
             let files: &'static SplitModel =
                 Box::leak(Box::new(SplitModel::open(&self.config.model_path)?));
             info!(
-                "Qwen3-Next model: {} file(s), {:.1} GB",
+                "{} model: {} file(s), {:.1} GB",
+                gguf.architecture(),
                 files.n_files(),
                 files.total_bytes as f64 / 1e9
             );

@@ -476,7 +476,7 @@ fn main() -> Result<()> {
             );
 
             let gguf = model::gguf::GgufFile::open(&model)?;
-            if gguf.architecture() == inference::qwen3next::ARCH {
+            if inference::qwen3next::supports_arch(gguf.architecture()) {
                 let sampler = inference::sampler::Sampler::new(temperature, top_k, top_p);
                 return inference::qwen3next::run_prompt(&model, &prompt, max_tokens, &sampler);
             }
@@ -872,7 +872,7 @@ fn main() -> Result<()> {
             info!("Loading model: {}", model.display());
 
             let gguf = model::gguf::GgufFile::open(&model)?;
-            if gguf.architecture() == inference::qwen3next::ARCH {
+            if inference::qwen3next::supports_arch(gguf.architecture()) {
                 let sampler = inference::sampler::Sampler::with_penalties(
                     temperature,
                     top_k,
