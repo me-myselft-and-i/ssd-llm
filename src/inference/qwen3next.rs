@@ -271,6 +271,15 @@ impl<'a> QMat<'a> {
         row_bytes(self.dtype, self.cols)
     }
 
+    fn gpu(self) -> crate::cuda::QMatrix<'a> {
+        crate::cuda::QMatrix {
+            data: &self.data[..self.rows * self.row_bytes()],
+            dtype: self.dtype,
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+
     /// Rows `first..first + n`, e.g. one expert of a packed expert tensor.
     fn rows(&self, first: usize, n: usize) -> QMat<'a> {
         let rb = self.row_bytes();
@@ -310,6 +319,23 @@ struct DeltaNet<'a> {
     a: Vec<f32>,
     norm: Vec<f32>,
     out: QMat<'a>,
+}
+
+impl<'a> DeltaNet<'a> {
+    /// The input projections, in the order their outputs are read:
+    /// qkvz (one matrix or qkv and z), then ba (one or beta and alpha).
+    fn projections(&self) -> Vec<QMat<'a>> {
+        let mut ms = Vec::with_capacity(4);
+        match self.qkvz {
+            Qkvz::Interleaved(w) => ms.push(w),
+            Qkvz::Split { qkv, z } => ms.extend([qkv, z]),
+        }
+        match self.ba {
+            Ba::Interleaved(w) => ms.push(w),
+            Ba::Split { beta, alpha } => ms.extend([beta, alpha]),
+        }
+        ms
+    }
 }
 
 struct Attention<'a> {
@@ -359,6 +385,12 @@ struct Dense<'a> {
 impl Dense<'_> {
     /// The output for `n` inputs `h` (n × n_embd).
     fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        if let Some(gpu) = gpu_for(&[self.gate, self.up, self.down]) {
+            let [gate, up, down] = [self.gate, self.up, self.down].map(QMat::gpu);
+            if let Some(y) = gpu.ffn_q(&gate, &up, &down, h, n) {
+                return Ok(y);
+            }
+        }
         let act = if n == 1 {
             let [g, u] = take2(matvec_many(&[(self.gate, h), (self.up, h)])?);
             swiglu(&g, &u)
@@ -820,7 +852,7 @@ impl<'a> Qwen3Next<'a> {
     /// Next-token logits from one token's final residual.
     fn logits(&self, x: &[f32]) -> Result<Vec<f32>> {
         let (h, _) = self.block_input(&self.output_norm, x, 1)?;
-        Ok(matvec_many(&[(self.output, &h)])?.remove(0))
+        Ok(project(&[self.output], &h, 1)?.remove(0))
     }
 
     /// Run the PLE module if `layer` has it.
@@ -905,7 +937,7 @@ impl<'a> Qwen3Next<'a> {
     ) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let hd = c.head_dim;
-        let [qg, mut k, v] = take3(matvec_many(&[(a.wq, h), (a.wk, h), (a.wv, h)])?);
+        let [qg, mut k, v] = take3(project(&[a.wq, a.wk, a.wv], h, 1)?);
 
         // Split the interleaved [q, gate] per head.
         let mut q = vec![0.0; c.n_head * hd];
@@ -956,7 +988,7 @@ impl<'a> Qwen3Next<'a> {
         for (o, g) in out.iter_mut().zip(&gate) {
             *o *= sigmoid(*g);
         }
-        Ok(matvec_many(&[(a.wo, &out)])?.remove(0))
+        Ok(project(&[a.wo], &out, 1)?.remove(0))
     }
 
     fn delta_net(
@@ -972,16 +1004,7 @@ impl<'a> Qwen3Next<'a> {
         let key_dim = nk * dk;
 
         // Project to q, k, v (the conv input, in that order), z, and b/a.
-        let mut jobs = Vec::with_capacity(4);
-        match d.qkvz {
-            Qkvz::Interleaved(w) => jobs.push((w, h)),
-            Qkvz::Split { qkv, z } => jobs.extend([(qkv, h), (z, h)]),
-        }
-        match d.ba {
-            Ba::Interleaved(w) => jobs.push((w, h)),
-            Ba::Split { beta, alpha } => jobs.extend([(beta, h), (alpha, h)]),
-        }
-        let mut outs = matvec_many(&jobs)?.into_iter();
+        let mut outs = project(&d.projections(), h, 1)?.into_iter();
         let mut next = || outs.next().expect("projection output");
         let (qkv, z) = match d.qkvz {
             Qkvz::Interleaved(_) => deinterleave_qkvz(&next(), nk, dk, r * dv),
@@ -1027,7 +1050,7 @@ impl<'a> Qwen3Next<'a> {
                 *o *= c.out_gate(z);
             }
         }
-        Ok(matvec_many(&[(d.out, &out)])?.remove(0))
+        Ok(project(&[d.out], &out, 1)?.remove(0))
     }
 
     fn moe(&self, l: &Moe, h: &[f32]) -> Result<Vec<f32>> {
@@ -1182,7 +1205,7 @@ impl<'a> Qwen3Next<'a> {
         let c = &self.cfg;
         let hd = c.head_dim;
         let (q_dim, kv_dim) = (c.n_head * hd, c.n_head_kv * hd);
-        let [qg, mut k, v] = take3(matmul_many(&[(a.wq, h, n), (a.wk, h, n), (a.wv, h, n)])?);
+        let [qg, mut k, v] = take3(project(&[a.wq, a.wk, a.wv], h, n)?);
 
         let mut q = vec![0.0; n * q_dim];
         let mut gate = vec![0.0; n * q_dim];
@@ -1236,7 +1259,7 @@ impl<'a> Qwen3Next<'a> {
         for (o, g) in out.iter_mut().zip(&gate) {
             *o *= sigmoid(*g);
         }
-        Ok(matmul_many(&[(a.wo, &out, n)])?.remove(0))
+        Ok(project(&[a.wo], &out, n)?.remove(0))
     }
 
     fn delta_net_batch(
@@ -1252,16 +1275,7 @@ impl<'a> Qwen3Next<'a> {
         let r = nv / nk;
         let (key_dim, value_dim, conv_dim) = (nk * dk, nv * dv, c.conv_dim());
 
-        let mut jobs = Vec::with_capacity(4);
-        match d.qkvz {
-            Qkvz::Interleaved(w) => jobs.push((w, h, n)),
-            Qkvz::Split { qkv, z } => jobs.extend([(qkv, h, n), (z, h, n)]),
-        }
-        match d.ba {
-            Ba::Interleaved(w) => jobs.push((w, h, n)),
-            Ba::Split { beta, alpha } => jobs.extend([(beta, h, n), (alpha, h, n)]),
-        }
-        let mut outs = matmul_many(&jobs)?.into_iter();
+        let mut outs = project(&d.projections(), h, n)?.into_iter();
         let mut next = || outs.next().expect("projection output");
         let (qkv, z) = match d.qkvz {
             Qkvz::Interleaved(_) => {
@@ -1346,7 +1360,7 @@ impl<'a> Qwen3Next<'a> {
                 }
             }
         }
-        Ok(matmul_many(&[(d.out, &out, n)])?.remove(0))
+        Ok(project(&[d.out], &out, n)?.remove(0))
     }
 
     fn moe_batch(&self, l: &Moe, h: &[f32], n: usize) -> Result<Vec<f32>> {
@@ -1487,6 +1501,33 @@ fn delta_rule_step(
             *sv += ki * d;
             *o += *sv * qi;
         }
+    }
+}
+
+/// The GPU, if there is one and it has kernels for every matrix in `ms`.
+fn gpu_for(ms: &[QMat]) -> Option<&'static crate::cuda::CudaGpu> {
+    if !ms.iter().all(|m| crate::cuda::has_quant_kernel(m.dtype)) {
+        return None;
+    }
+    crate::cuda::CudaGpu::global()
+}
+
+/// Products of the matrices `ms` (all with the same `cols`) with the same
+/// `n` token-major inputs `x`; one token-major output per matrix. They run
+/// on the GPU when all of them can be kept in VRAM, else on the CPU.
+fn project(ms: &[QMat], x: &[f32], n: usize) -> Result<Vec<Vec<f32>>> {
+    if let Some(gpu) = gpu_for(ms) {
+        let qs: Vec<_> = ms.iter().map(|m| m.gpu()).collect();
+        if let Some(ys) = gpu.project_q(&qs, x, n) {
+            return Ok(ys);
+        }
+    }
+    if n == 1 {
+        let jobs: Vec<_> = ms.iter().map(|&m| (m, x)).collect();
+        matvec_many(&jobs)
+    } else {
+        let jobs: Vec<_> = ms.iter().map(|&m| (m, x, n)).collect();
+        matmul_many(&jobs)
     }
 }
 
@@ -2602,6 +2643,96 @@ mod tests {
         }
         assert_close(&d.forward(&h, n).unwrap(), &want);
         assert_close(&d.forward(&h[e..2 * e], 1).unwrap(), &want[e..2 * e]);
+    }
+
+    /// With CUDA, `project` and the dense feed-forward run quantized
+    /// matrices on the GPU; they must agree with the CPU products.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_gpu_projections_match_cpu() {
+        use crate::cuda::random_quant_matrix;
+        if crate::cuda::CudaGpu::global().is_none() {
+            eprintln!("no CUDA device, skipping");
+            return;
+        }
+        let (e, ff) = (256, 512);
+        let mats: Vec<(Vec<u8>, GgmlType, usize, usize)> = vec![
+            (
+                random_quant_matrix(GgmlType::Q4K, 384, e, 1),
+                GgmlType::Q4K,
+                384,
+                e,
+            ),
+            (
+                random_quant_matrix(GgmlType::Q6K, 128, e, 2),
+                GgmlType::Q6K,
+                128,
+                e,
+            ),
+            (
+                random_quant_matrix(GgmlType::Q4K, ff, e, 3),
+                GgmlType::Q4K,
+                ff,
+                e,
+            ),
+            (
+                random_quant_matrix(GgmlType::Q4K, ff, e, 4),
+                GgmlType::Q4K,
+                ff,
+                e,
+            ),
+            (
+                random_quant_matrix(GgmlType::Q6K, e, ff, 5),
+                GgmlType::Q6K,
+                e,
+                ff,
+            ),
+        ];
+        let q: Vec<QMat> = mats
+            .iter()
+            .map(|(data, dtype, rows, cols)| QMat {
+                data,
+                dtype: *dtype,
+                rows: *rows,
+                cols: *cols,
+            })
+            .collect();
+        let close = |got: &[f32], want: &[f32], what: &str| {
+            assert_eq!(got.len(), want.len(), "{what}");
+            let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 2e-3 * scale, "{what}: {g} vs {w}");
+            }
+        };
+        for n in [1, 5] {
+            let x: Vec<f32> = (0..n * e).map(|i| pseudo(i as u64, 7)).collect();
+            let gpu = gpu_for(&q).expect("kernels for Q4_K and Q6_K");
+            assert!(
+                gpu.project_q(&[q[0].gpu()], &x, n).is_some(),
+                "GPU declined"
+            );
+            let [g0, u0, d0] = [q[2], q[3], q[4]].map(QMat::gpu);
+            assert!(gpu.ffn_q(&g0, &u0, &d0, &x, n).is_some(), "GPU declined");
+            let got = project(&q[..2], &x, n).unwrap();
+            let want = matmul_many(&[(q[0], &x, n), (q[1], &x, n)]).unwrap();
+            for (g, w) in got.iter().zip(&want) {
+                close(g, w, &format!("project, {n} tokens"));
+            }
+            let dense = Dense {
+                gate: q[2],
+                up: q[3],
+                down: q[4],
+            };
+            let [g, u] = take2(matmul_many(&[(q[2], &x, n), (q[3], &x, n)]).unwrap());
+            let want = matmul_many(&[(q[4], &swiglu(&g, &u), n)])
+                .unwrap()
+                .remove(0);
+            close(
+                &dense.forward(&x, n).unwrap(),
+                &want,
+                &format!("dense, {n} tokens"),
+            );
+        }
     }
 
     /// A tiny qwen4exp: 3 hyper-connection streams, separate b/a
