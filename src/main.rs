@@ -358,6 +358,91 @@ fn parse_memory_budget(s: &str) -> Result<usize> {
     }
 }
 
+/// Print the models in `dir` (and its subfolders) and the ones Ollama has
+/// downloaded, with their architecture and whether ssd-llm runs it.
+fn list_models(dir: &std::path::Path) -> Result<()> {
+    let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    // (name, size, architecture or why it is unknown, extra note)
+    let describe = |path: &std::path::Path| match model::gguf::GgufFile::open(path) {
+        Ok(g) => {
+            let arch = g.architecture().to_string();
+            let note = if inference::check_arch(&arch, true).is_ok() {
+                ""
+            } else {
+                "  (not supported)"
+            };
+            (arch, note.to_string())
+        }
+        Err(_) => ("?".to_string(), "  (unreadable)".to_string()),
+    };
+    let print_rows = |rows: &[(String, u64, String, String)]| {
+        let w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+        let wa = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
+        for (name, size, arch, note) in rows {
+            let line = format!("  {name:<w$}  {:>7.2} GB  {arch:<wa$}{note}", gb(*size));
+            println!("{}", line.trim_end());
+        }
+    };
+
+    let local = pull::list_local_models(dir)?;
+    if local.is_empty() {
+        println!("No models in {}", dir.display());
+        println!("Download one with: ssd-llm pull <user/repo:file.gguf>");
+    } else {
+        println!("📦 Models in {}:", dir.display());
+        let rows: Vec<_> = local
+            .iter()
+            .map(|m| {
+                let (arch, mut note) = if m.is_complete() {
+                    describe(&m.path)
+                } else {
+                    ("?".to_string(), String::new())
+                };
+                if m.parts_total > 1 {
+                    note = if m.is_complete() {
+                        format!("  ({} files){note}", m.parts_total)
+                    } else {
+                        format!(
+                            "  (incomplete: {} of {} files)",
+                            m.parts_found, m.parts_total
+                        )
+                    };
+                }
+                (m.path.display().to_string(), m.size, arch, note)
+            })
+            .collect();
+        print_rows(&rows);
+    }
+
+    if let Some(ollama_dir) = model::ollama::models_dir() {
+        let ollama = model::ollama::list_models(&ollama_dir);
+        if !ollama.is_empty() {
+            println!();
+            println!("🦙 Ollama models ({}):", ollama_dir.display());
+            let rows: Vec<_> = ollama
+                .iter()
+                .map(|(name, blob)| match blob {
+                    Ok(path) => {
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        let (arch, note) = describe(path);
+                        (name.display(), size, arch, note)
+                    }
+                    Err(_) => (
+                        name.display(),
+                        0,
+                        "?".to_string(),
+                        "  (no GGUF file)".to_string(),
+                    ),
+                })
+                .collect();
+            print_rows(&rows);
+        }
+    }
+    println!();
+    println!("Run one with: ssd-llm run <name or path> --prompt \"...\"");
+    Ok(())
+}
+
 /// Replace a model given by its Ollama name with the path of its GGUF file,
 /// returning the name.
 fn resolve_model(model: &mut PathBuf) -> Result<Option<String>> {
@@ -875,21 +960,7 @@ fn main() -> Result<()> {
 
         Commands::Models { dir } => {
             let dir = dir.unwrap_or_else(pull::default_model_dir);
-            let models = pull::list_local_models(&dir)?;
-            if models.is_empty() {
-                println!("No models found in {}", dir.display());
-                println!("Download one with: ssd-llm pull <user/repo:file.gguf>");
-            } else {
-                println!("📦 Local models ({}):", dir.display());
-                for (name, size) in &models {
-                    println!(
-                        "  {} ({:.2} GB)",
-                        name,
-                        *size as f64 / (1024.0 * 1024.0 * 1024.0)
-                    );
-                }
-                println!("  Total: {} model(s)", models.len());
-            }
+            list_models(&dir)?;
         }
 
         Commands::Chat {

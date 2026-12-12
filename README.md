@@ -188,7 +188,7 @@ ssd-llm serve qwen3.5:9b --port 8080
 # Download a model from Hugging Face
 ssd-llm pull TheBloke/Llama-2-7B-GGUF:llama-2-7b.Q4_0.gguf
 
-# List local models
+# List local models (subfolders and Ollama's models too), with their architecture
 ssd-llm models
 
 # Use a model Ollama has already downloaded, by its Ollama name

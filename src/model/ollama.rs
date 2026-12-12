@@ -186,6 +186,43 @@ pub fn model_blob(name: &OllamaName, models: &Path) -> Result<PathBuf> {
     Ok(blob)
 }
 
+/// Every model in Ollama's model folder `models`, sorted by name, with its
+/// GGUF file or why it has none.
+pub fn list_models(models: &Path) -> Vec<(OllamaName, Result<PathBuf>)> {
+    let dirs = |p: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(rd) = std::fs::read_dir(p) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (host, host_dir) in dirs(&models.join("manifests")) {
+        // Windows file names can't hold the colon of a port.
+        let host = host.replace("%3A", ":");
+        for (namespace, ns_dir) in dirs(&host_dir) {
+            for (model, model_dir) in dirs(&ns_dir) {
+                for (tag, tag_path) in dirs(&model_dir) {
+                    if !tag_path.is_file() {
+                        continue;
+                    }
+                    let name = OllamaName {
+                        host: host.clone(),
+                        namespace: namespace.clone(),
+                        model: model.clone(),
+                        tag,
+                    };
+                    let blob = model_blob(&name, models);
+                    out.push((name, blob));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(name, _)| name.display());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +334,27 @@ mod tests {
         std::fs::remove_file(blob).unwrap();
         let err = model_blob(&OllamaName::parse("qwen3.5:9b").unwrap(), &models).unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
+        std::fs::remove_dir_all(models).unwrap();
+    }
+
+    #[test]
+    fn test_list_models_finds_every_tag() {
+        let models = fake_models("list");
+        // A second model whose manifest lists no model layer.
+        let other = models.join("manifests/registry.ollama.ai/someone/emb");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("v1"), r#"{"layers":[]}"#).unwrap();
+
+        let list = list_models(&models);
+        let names: Vec<String> = list.iter().map(|(n, _)| n.display()).collect();
+        assert_eq!(names, ["qwen3.5:9b", "someone/emb:v1"]);
+        assert!(list[0]
+            .1
+            .as_ref()
+            .unwrap()
+            .ends_with("sha256-02d45dc1cf451ba2475ac33b301c2dd8f985abe4c182ce04a1f2f5bf0260278d"));
+        assert!(list[1].1.is_err());
+        assert!(list_models(&models.join("nowhere")).is_empty());
         std::fs::remove_dir_all(models).unwrap();
     }
 
