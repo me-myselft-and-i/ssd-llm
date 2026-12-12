@@ -322,6 +322,14 @@ curl -X POST http://localhost:11434/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Hello!"}], "max_tokens": 128}'
 ```
 
+### Postman collection
+
+[`postman/ssd-llm.postman_collection.json`](postman/ssd-llm.postman_collection.json) has a request for each endpoint, with tests: status, Ollama-style generate and chat (streaming, raw prompts, follow-up turns), OpenAI-style chat completions and embeddings, and pulling models. Import it into Postman and set the `baseUrl` (default `http://127.0.0.1:8080`) and `model` collection variables. The Postman CLI runs it too:
+
+```bash
+postman collection run postman/ssd-llm.postman_collection.json --env-var "baseUrl=http://127.0.0.1:8080" -i "Ollama API" -i "OpenAI API"
+```
+
 ## How It Works
 
 ### Layer Streaming Architecture
