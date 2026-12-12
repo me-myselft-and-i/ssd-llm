@@ -157,11 +157,22 @@ impl<B> WeightCache<B> {
         self.entries.get(key).map(|e| &e.buf)
     }
 
-    /// Evict stale entries (oldest first) until `bytes` more fit.
-    fn make_room(&mut self, bytes: usize) -> bool {
-        if self.used_bytes + bytes <= self.budget_bytes {
-            return true;
-        }
+    pub fn contains(&self, key: &WeightKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Whether `bytes` more could be admitted now, evicting only stale
+    /// entries. Changes nothing, so a group of tensors that must be resident
+    /// together can be checked before any of them is uploaded.
+    pub fn can_admit(&self, bytes: usize) -> bool {
+        bytes <= self.budget_bytes
+            && self.used_bytes - self.stale_bytes(&self.stale_candidates()) + bytes
+                <= self.budget_bytes
+    }
+
+    /// Stale entries, oldest first: not touched in the current operation nor
+    /// in the last few passes over every tensor seen so far.
+    fn stale_candidates(&self) -> Vec<(u64, WeightKey)> {
         let stale_after = STALE_PASSES * self.seen.len() as u64;
         let mut candidates: Vec<(u64, WeightKey)> = self
             .entries
@@ -170,7 +181,20 @@ impl<B> WeightCache<B> {
             .map(|(k, e)| (e.last_tick, *k))
             .collect();
         candidates.sort_unstable();
-        let reclaimable: usize = candidates.iter().map(|(_, k)| self.entries[k].bytes).sum();
+        candidates
+    }
+
+    fn stale_bytes(&self, candidates: &[(u64, WeightKey)]) -> usize {
+        candidates.iter().map(|(_, k)| self.entries[k].bytes).sum()
+    }
+
+    /// Evict stale entries (oldest first) until `bytes` more fit.
+    fn make_room(&mut self, bytes: usize) -> bool {
+        if self.used_bytes + bytes <= self.budget_bytes {
+            return true;
+        }
+        let candidates = self.stale_candidates();
+        let reclaimable = self.stale_bytes(&candidates);
         if self.used_bytes - reclaimable + bytes > self.budget_bytes {
             // Evicting every stale entry still wouldn't make room: keep them
             // rather than throwing away useful residents for nothing.
@@ -261,6 +285,25 @@ mod tests {
         assert!(c.get(&(1, 2)).is_some() && c.get(&(1, 3)).is_some());
         assert!(c.get(&(1, 0)).is_none() && c.get(&(1, 1)).is_none());
         assert_eq!(c.used_bytes(), 80);
+    }
+
+    #[test]
+    fn test_can_admit_is_a_dry_run_that_counts_stale_entries() {
+        let mut c: WeightCache<u32> = WeightCache::new(100);
+        c.begin_op();
+        c.ensure((1, 0), 60, up(0)).unwrap();
+        assert!(c.can_admit(40));
+        assert!(!c.can_admit(41), "only 40 bytes free, nothing stale");
+        assert!(!c.can_admit(101));
+        // Make entry 0 stale: many passes over another (too big) tensor.
+        for _ in 0..20 {
+            c.begin_op();
+            c.ensure((2, 0), 1000, up(9)).unwrap();
+        }
+        c.begin_op();
+        assert!(c.can_admit(100), "the stale entry can be evicted");
+        assert!(c.contains(&(1, 0)), "can_admit evicts nothing");
+        assert_eq!(c.used_bytes(), 60);
     }
 
     #[test]

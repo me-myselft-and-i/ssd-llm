@@ -4,6 +4,9 @@
 
 ### Performance
 
+- **Quantized weights stay quantized in VRAM (CUDA).** Llama-family layers used to be dequantized to f32 on the CPU (Mistral 7B Q4_K_M: 4.4 GB on disk, 29 GB in RAM), so decode was limited by CPU memory bandwidth and only a fraction of the fp16 copies fit in 8 GB of VRAM. Q4_0, Q8_0, Q4_K, Q5_K and Q6_K matrices are now uploaded as raw GGUF blocks, and new kernels (`matvec_<fmt>`/`matmul_<fmt>` in `kernels.cu`) decode them while multiplying. A layer goes to the GPU only when all of its matrices fit; otherwise it uses the old path. The attention output projection, residual add, FFN norm, FFN and second residual add run in one GPU round trip per layer, because each host↔device copy costs 35–45 µs under WDDM. On an RTX 5070 Laptop (8 GB), Mistral 7B Instruct v0.2 Q4_K_M decode went from 1.8 to 20–34 tok/s (it varies with the GPU's power state), and prefill of a 19-token prompt from 17.6 s to 1–1.7 s. TinyLlama Q4_K_M went from 8 to 31 tok/s. Output is unchanged.
+- **Faster decode attention.** Attention for a single token runs its heads in parallel, the q·k dot product is vectorized (`attend_heads`), and RoPE computes its sin/cos table once per call instead of once per head.
+
 - **Batched prefill without Metal (CUDA and CPU).** Prefill used to run every prompt token through all seven projections of every layer one at a time, re-reading each weight per token. Each layer now processes the whole prompt at once (`prefill_layer_batched`): Q/K/V, output and FFN projections are batched matrix products, new CUDA kernels `matmul_f16w` and `silu_mul` read each weight once per 16 tokens, and on the CPU each weight row is reused for every token while it is in L1 cache. Causal attention for the prompt tokens runs in parallel. Metal (macOS) and MoE models keep the per-token path.
 - **Faster attention over long contexts.** Attention read the cached V vectors with a stride, one position at a time for every output element. `attend_cached` reads each K/V row contiguously, which speeds up decode after a long prompt as well.
 - **Layer loading and GPU upload use all cores.** Dequantization and the f32 → fp16 conversion for VRAM were single-threaded. Both now split work across threads (`src/parallel.rs`, shared with the CPU matvecs).
@@ -32,6 +35,7 @@
 
 ### Fixed
 
+- **Wrong RoPE base for Mistral v0.2 and other models.** The Llama path always used a RoPE frequency base of 10000. It now reads `{arch}.rope.freq_base` from the GGUF (1,000,000 for Mistral v0.2), which matters once the context is longer than a few hundred tokens.
 - **`serve` dropped requests from PowerShell and other .NET clients on Windows.** Accepted connections inherited the listener's non-blocking mode on Windows, so when a request's body arrived in a separate packet the read failed with WouldBlock and the connection was closed. Connections are now blocking, with a 30 s read timeout so a silent client can't stall the server.
 - **Line breaks were printed as `<0x0A>`** with Llama, Mistral and other SentencePiece models. Byte-fallback tokens are now decoded to their bytes, and characters split across several of them are reassembled.
 - Integer metadata of any width can be read with `as_u32`/`as_u64`. 8- and 16-bit values used to come back as missing, so a split model's `split.count` (u16) was ignored.

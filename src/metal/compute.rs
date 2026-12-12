@@ -634,12 +634,17 @@ pub fn rope_f32_multi_head(
     theta_base: f32,
 ) {
     let half_dim = head_dim / 2;
+    // The rotation depends only on the position and the pair index, so
+    // compute it once for all heads.
+    let rot: Vec<(f32, f32)> = (0..half_dim)
+        .map(|i| {
+            let freq = 1.0 / theta_base.powf(2.0 * i as f32 / head_dim as f32);
+            (position as f32 * freq).sin_cos()
+        })
+        .collect();
     for h in 0..n_heads {
         let base = h * head_dim;
-        for i in 0..half_dim {
-            let freq = 1.0 / theta_base.powf(2.0 * i as f32 / head_dim as f32);
-            let angle = position as f32 * freq;
-            let (sin_val, cos_val) = angle.sin_cos();
+        for (i, &(sin_val, cos_val)) in rot.iter().enumerate() {
             let idx0 = base + i * 2;
             let idx1 = idx0 + 1;
             if idx1 < x.len() {

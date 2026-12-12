@@ -80,9 +80,47 @@ where
     });
 }
 
+/// Like [`par_rows_by`], for a few heavy items (such as attention heads)
+/// rather than many light rows: tasks may hold as little as one item.
+pub fn par_items<T: Send, F>(out: &mut [T], item_len: usize, work: usize, f: F)
+where
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let item_len = item_len.max(1);
+    let items = out.len() / item_len;
+    let threads = cpu_threads();
+    if work < PAR_MIN_WORK || items <= 1 || threads <= 1 {
+        f(0, out);
+        return;
+    }
+    let per_task = items.div_ceil(threads);
+    pool().install(|| {
+        out.par_chunks_mut(per_task * item_len)
+            .enumerate()
+            .for_each(|(i, ys)| f(i * per_task, ys));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_par_items_covers_every_item_once() {
+        // 32 items of 128, enough work to split: every item written once,
+        // with the right index.
+        let mut out = vec![0usize; 32 * 128];
+        par_items(&mut out, 128, PAR_MIN_WORK, |first, ys| {
+            for (j, item) in ys.chunks_mut(128).enumerate() {
+                for v in item {
+                    *v += first + j + 1;
+                }
+            }
+        });
+        for (i, item) in out.chunks(128).enumerate() {
+            assert!(item.iter().all(|&v| v == i + 1), "item {i}");
+        }
+    }
 
     #[test]
     fn test_par_rows_by_covers_every_row_once() {

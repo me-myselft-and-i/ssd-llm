@@ -131,7 +131,7 @@ cargo build --release --features cuda
 - **Build:** needs no CUDA Toolkit. The CUDA driver and NVRTC are loaded at runtime, and a binary built this way still runs on the CPU on machines without an NVIDIA GPU.
 - **Run:** needs an NVIDIA driver with CUDA 13 support (R580 or newer) and [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 13.x, which provides NVRTC to compile the kernels to native code for your GPU at startup. The toolkit may be newer than the driver. `CUDA_PATH`'s `bin` folders are searched automatically.
 - **What runs on the GPU:** the large matrix-vector products: the Q/K/V and attention output projections, the SwiGLU feed-forward and the vocabulary projection. Norms, RoPE and attention scores stay on the CPU, where they're cheaper than a PCIe round trip.
-- **VRAM:** weights are cached in VRAM as fp16. Layers that don't fit run on the CPU. On a discrete GPU, copying a weight over PCIe for a single use is slower than the CPU, so the GPU only helps for the weights it can keep resident. A model whose f32 weights are N GB needs about N/2 GB of VRAM to run entirely on the GPU.
+- **VRAM:** Q4_0, Q8_0, Q4_K, Q5_K and Q6_K weights are kept in VRAM in their original quantized form and decoded inside the matmul kernels, so a 4.4 GB Mistral 7B Q4_K_M file takes about 4.4 GB of VRAM. Other types are converted to fp16. A layer runs on the GPU only when all seven of its weight matrices fit; layers that don't fit run on the CPU. Windows' "Shared GPU memory" is not used: it is system RAM read over PCIe, which is slower than the CPU reading it directly.
 - At startup, `ssd-llm` prints `✓ CUDA GPU acceleration active: <GPU> …`, or the reason it fell back to the CPU.
 
 | Environment variable | Effect |

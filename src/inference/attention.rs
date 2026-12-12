@@ -225,26 +225,47 @@ pub fn attend_cached(
     n_head_kv: usize,
     head_dim: usize,
 ) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_head * head_dim];
+    attend_heads(
+        q, kv_cache, seq_len, n_head, n_head_kv, head_dim, 0, &mut out,
+    );
+    out
+}
+
+/// [`attend_cached`] for the heads `first_head..` that `out` has room for
+/// (`out.len() / head_dim` of them), so one query's heads can be split
+/// across threads. `out` is overwritten.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_heads(
+    q: &[f32],
+    kv_cache: &LayerKvCache,
+    seq_len: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    first_head: usize,
+    out: &mut [f32],
+) {
     let scale = 1.0 / (head_dim as f32).sqrt();
     let kv_group_size = (n_head / n_head_kv.max(1)).max(1);
-    let mut out = vec![0.0f32; n_head * head_dim];
     let mut scores = vec![0.0f32; seq_len];
-    for h in 0..n_head {
+    for (i, o) in out.chunks_exact_mut(head_dim).enumerate() {
+        let h = first_head + i;
         let kv_h = (h / kv_group_size).min(n_head_kv.saturating_sub(1));
         let q_head = &q[h * head_dim..(h + 1) * head_dim];
         for (pos, s) in scores.iter_mut().enumerate() {
             let k = kv_cache.key_at(pos, kv_h);
-            *s = q_head.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+            // Lane-wise: a plain iterator sum can't be vectorized.
+            *s = crate::metal::compute::dot_f32_lanes(q_head, k) * scale;
         }
         softmax_f32_fast(&mut scores);
-        let o = &mut out[h * head_dim..(h + 1) * head_dim];
+        o.fill(0.0);
         for (pos, &p) in scores.iter().enumerate() {
             for (od, vd) in o.iter_mut().zip(kv_cache.value_at(pos, kv_h)) {
                 *od += p * vd;
             }
         }
     }
-    out
 }
 
 /// Legacy single-token attention (no cache, kept for compatibility)
