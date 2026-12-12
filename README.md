@@ -177,6 +177,9 @@ ssd-llm pull TheBloke/Llama-2-7B-GGUF:llama-2-7b.Q4_0.gguf
 # List local models
 ssd-llm models
 
+# Use a model Ollama has already downloaded, by its Ollama name
+ssd-llm run qwen3.5:9b --prompt "Hello"
+
 # Show model info
 ssd-llm info model.gguf
 
