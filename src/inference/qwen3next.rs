@@ -1,12 +1,14 @@
-//! Qwen3-Next (`general.architecture = qwen3next`), e.g. Qwen3-Coder-Next,
-//! and Qwen3.8-Flash-Next (`qwen4exp`), which adds hyper-connections and
-//! n-gram embeddings to the same layers (see `qwen4exp`).
+//! Qwen3-Next (`general.architecture = qwen3next`), e.g. Qwen3-Coder-Next;
+//! Qwen3.5 (`qwen35`, dense, and `qwen35moe`); and Qwen3.8-Flash-Next
+//! (`qwen4exp`), which adds hyper-connections and n-gram embeddings to the
+//! same layers (see `qwen4exp`).
 //!
 //! A hybrid model: three of every four layers use Gated DeltaNet, a linear
 //! attention with a fixed-size recurrent state; every fourth layer uses
-//! full attention with an output gate and partial RoPE. Every layer's
-//! feed-forward is a mixture of 512 small experts (10 used per token) plus
-//! an always-on shared expert.
+//! full attention with an output gate and partial RoPE. Each layer's
+//! feed-forward is either a mixture of small experts (Qwen3-Next: 512, 10
+//! used per token) plus an always-on shared expert, or one dense SwiGLU
+//! (`qwen35`).
 //!
 //! The model has 80B parameters but uses only ~3B per token, so weights are
 //! read still quantized from the memory-mapped GGUF files and only the
@@ -29,7 +31,7 @@ use std::time::Instant;
 pub const ARCH: &str = "qwen3next";
 
 /// The architectures this module runs.
-pub const ARCHS: [&str; 2] = [ARCH, "qwen4exp"];
+pub const ARCHS: [&str; 4] = [ARCH, "qwen35", "qwen35moe", "qwen4exp"];
 
 /// Whether a GGUF of architecture `arch` is run by this module.
 pub fn supports_arch(arch: &str) -> bool {
@@ -56,6 +58,9 @@ pub struct Config {
     pub rope_dims: usize,
     pub rope_theta: f32,
     pub eps: f32,
+    /// Width of the dense feed-forward; 0 for a mixture of experts.
+    pub n_ff: usize,
+    /// Number of experts; 0 for a dense feed-forward.
     pub n_expert: usize,
     pub n_expert_used: usize,
     pub n_ff_exp: usize,
@@ -90,6 +95,8 @@ impl Config {
             "architecture {arch} is not a Qwen3-Next variant"
         );
         let qwen4exp = arch == "qwen4exp";
+        // Qwen3.5's converter stores the DeltaNet value heads tiled.
+        let v_tiled = qwen4exp || arch.starts_with("qwen35");
         let get = |k: &str| g.metadata.get(&format!("{arch}.{k}"));
         let u = |k: &str| -> Result<usize> {
             get(k)
@@ -151,9 +158,26 @@ impl Config {
             _ => None,
         };
         let ssm_v_heads = u("ssm.time_step_rank")?;
+        // A dense model has no expert keys, a mixture of experts no dense
+        // feed-forward width.
+        let moe = get("expert_count").is_some();
+        let (n_ff, n_expert, n_expert_used, n_ff_exp, n_ff_shexp) = if moe {
+            (
+                0,
+                u("expert_count")?,
+                u("expert_used_count")?,
+                u("expert_feed_forward_length")?,
+                u("expert_shared_feed_forward_length")?,
+            )
+        } else {
+            (u("feed_forward_length")?, 0, 0, 0, 0)
+        };
+        // Multi-token-prediction layers come after the model's own layers
+        // in `block_count`; they only serve speculative decoding.
+        let n_mtp = u("nextn_predict_layers").unwrap_or(0);
         let cfg = Self {
             arch: arch.clone(),
-            n_layer: u("block_count")?,
+            n_layer: u("block_count")?.saturating_sub(n_mtp),
             n_embd: u("embedding_length")?,
             n_head: u("attention.head_count")?,
             n_head_kv: u("attention.head_count_kv")?,
@@ -161,10 +185,11 @@ impl Config {
             rope_dims: u("rope.dimension_count")?,
             rope_theta: f("rope.freq_base")?,
             eps: f("attention.layer_norm_rms_epsilon")?,
-            n_expert: u("expert_count")?,
-            n_expert_used: u("expert_used_count")?,
-            n_ff_exp: u("expert_feed_forward_length")?,
-            n_ff_shexp: u("expert_shared_feed_forward_length")?,
+            n_ff,
+            n_expert,
+            n_expert_used,
+            n_ff_exp,
+            n_ff_shexp,
             conv_kernel: u("ssm.conv_kernel")?,
             ssm_k_heads: u("ssm.group_count")?,
             ssm_v_heads,
@@ -173,7 +198,7 @@ impl Config {
             full_attn_interval: u("full_attention_interval").unwrap_or(4),
             hyper,
             ple,
-            v_tiled: qwen4exp,
+            v_tiled,
             sigmoid_out_gate: qwen4exp,
             max_context: if qwen4exp {
                 Some(u("attention.indexer.top_k")?)
@@ -189,7 +214,12 @@ impl Config {
                 && cfg.rope_dims <= cfg.head_dim
                 && cfg.rope_dims.is_multiple_of(2)
                 && cfg.conv_kernel >= 1
-                && cfg.n_expert_used <= cfg.n_expert
+                && cfg.n_layer > 0
+                && (if moe {
+                    cfg.n_expert_used > 0 && cfg.n_expert_used <= cfg.n_expert
+                } else {
+                    cfg.n_ff > 0
+                })
                 && cfg.full_attn_interval > 0
                 && cfg.hyper.is_none_or(|(count, rank)| count > 1 && rank > 0)
                 && cfg.ple.as_ref().is_none_or(|(layer, _, kernel)| {
@@ -306,10 +336,8 @@ enum Norm<'a> {
     Hyper(HyperMix<'a>),
 }
 
-struct Layer<'a> {
-    attn_norm: Norm<'a>,
-    post_norm: Norm<'a>,
-    mixer: Mixer<'a>,
+/// A mixture of experts with an always-on shared expert.
+struct Moe<'a> {
     router: QMat<'a>,
     gate_exps: QMat<'a>,
     up_exps: QMat<'a>,
@@ -319,6 +347,44 @@ struct Layer<'a> {
     down_sh: QMat<'a>,
     /// Input weights of the shared expert's scalar sigmoid gate.
     sh_gate: Vec<f32>,
+}
+
+/// A dense SwiGLU feed-forward: down(silu(gate·h) ⊙ up·h).
+struct Dense<'a> {
+    gate: QMat<'a>,
+    up: QMat<'a>,
+    down: QMat<'a>,
+}
+
+impl Dense<'_> {
+    /// The output for `n` inputs `h` (n × n_embd).
+    fn forward(&self, h: &[f32], n: usize) -> Result<Vec<f32>> {
+        let act = if n == 1 {
+            let [g, u] = take2(matvec_many(&[(self.gate, h), (self.up, h)])?);
+            swiglu(&g, &u)
+        } else {
+            let [g, u] = take2(matmul_many(&[(self.gate, h, n), (self.up, h, n)])?);
+            swiglu(&g, &u)
+        };
+        let mut out = if n == 1 {
+            matvec_many(&[(self.down, &act)])?
+        } else {
+            matmul_many(&[(self.down, &act, n)])?
+        };
+        Ok(out.remove(0))
+    }
+}
+
+enum Ffn<'a> {
+    Moe(Moe<'a>),
+    Dense(Dense<'a>),
+}
+
+struct Layer<'a> {
+    attn_norm: Norm<'a>,
+    post_norm: Norm<'a>,
+    mixer: Mixer<'a>,
+    ffn: Ffn<'a>,
 }
 
 pub struct Qwen3Next<'a> {
@@ -584,14 +650,24 @@ impl<'a> Qwen3Next<'a> {
                 attn_norm: norm(&n("attn_norm.weight"), &n("hc_attn"), true)?,
                 post_norm: norm(&n("post_attention_norm.weight"), &n("hc_ffn"), true)?,
                 mixer,
-                router: mat(&n("ffn_gate_inp.weight"), e, c.n_expert)?,
-                gate_exps: mat(&n("ffn_gate_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
-                up_exps: mat(&n("ffn_up_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
-                down_exps: mat(&n("ffn_down_exps.weight"), c.n_ff_exp, c.n_expert * e)?,
-                gate_sh: mat(&n("ffn_gate_shexp.weight"), e, c.n_ff_shexp)?,
-                up_sh: mat(&n("ffn_up_shexp.weight"), e, c.n_ff_shexp)?,
-                down_sh: mat(&n("ffn_down_shexp.weight"), c.n_ff_shexp, e)?,
-                sh_gate: vec(&n("ffn_gate_inp_shexp.weight"), e)?,
+                ffn: if c.n_expert > 0 {
+                    Ffn::Moe(Moe {
+                        router: mat(&n("ffn_gate_inp.weight"), e, c.n_expert)?,
+                        gate_exps: mat(&n("ffn_gate_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
+                        up_exps: mat(&n("ffn_up_exps.weight"), e, c.n_expert * c.n_ff_exp)?,
+                        down_exps: mat(&n("ffn_down_exps.weight"), c.n_ff_exp, c.n_expert * e)?,
+                        gate_sh: mat(&n("ffn_gate_shexp.weight"), e, c.n_ff_shexp)?,
+                        up_sh: mat(&n("ffn_up_shexp.weight"), e, c.n_ff_shexp)?,
+                        down_sh: mat(&n("ffn_down_shexp.weight"), c.n_ff_shexp, e)?,
+                        sh_gate: vec(&n("ffn_gate_inp_shexp.weight"), e)?,
+                    })
+                } else {
+                    Ffn::Dense(Dense {
+                        gate: mat(&n("ffn_gate.weight"), e, c.n_ff)?,
+                        up: mat(&n("ffn_up.weight"), e, c.n_ff)?,
+                        down: mat(&n("ffn_down.weight"), c.n_ff, e)?,
+                    })
+                },
             });
         }
 
@@ -805,7 +881,10 @@ impl<'a> Qwen3Next<'a> {
             self.block_output(&layer.attn_norm, &mut x, &mixed, &inject);
 
             let (h, inject) = self.block_input(&layer.post_norm, &x, 1)?;
-            let out = self.moe(layer, &h)?;
+            let out = match &layer.ffn {
+                Ffn::Moe(m) => self.moe(m, &h)?,
+                Ffn::Dense(d) => d.forward(&h, 1)?,
+            };
             self.block_output(&layer.post_norm, &mut x, &out, &inject);
         }
         state.pos += 1;
@@ -951,7 +1030,7 @@ impl<'a> Qwen3Next<'a> {
         Ok(matvec_many(&[(d.out, &out)])?.remove(0))
     }
 
-    fn moe(&self, l: &Layer, h: &[f32]) -> Result<Vec<f32>> {
+    fn moe(&self, l: &Moe, h: &[f32]) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let (ff, e) = (c.n_ff_exp, c.n_embd);
         let [mut probs, sh_g, sh_u] =
@@ -1080,7 +1159,10 @@ impl<'a> Qwen3Next<'a> {
             self.block_output(&layer.attn_norm, &mut x, &mixed, &inject);
 
             let (h, inject) = self.block_input(&layer.post_norm, &x, n)?;
-            let out = self.moe_batch(layer, &h, n)?;
+            let out = match &layer.ffn {
+                Ffn::Moe(m) => self.moe_batch(m, &h, n)?,
+                Ffn::Dense(d) => d.forward(&h, n)?,
+            };
             self.block_output(&layer.post_norm, &mut x, &out, &inject);
         }
         state.pos += n;
@@ -1267,7 +1349,7 @@ impl<'a> Qwen3Next<'a> {
         Ok(matmul_many(&[(d.out, &out, n)])?.remove(0))
     }
 
-    fn moe_batch(&self, l: &Layer, h: &[f32], n: usize) -> Result<Vec<f32>> {
+    fn moe_batch(&self, l: &Moe, h: &[f32], n: usize) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let (ff, e) = (c.n_ff_exp, c.n_embd);
         let [mut logits, sh_g, sh_u] = take3(matmul_many(&[
@@ -2153,6 +2235,7 @@ mod tests {
             rope_dims: 4,
             rope_theta: 10000.0,
             eps: 1e-6,
+            n_ff: 0,
             n_expert: 8,
             n_expert_used: 3,
             n_ff_exp: 16,
@@ -2197,29 +2280,35 @@ mod tests {
             let n = |s: &str| format!("blk.{il}.{s}");
             put(n("attn_norm.weight"), &[e], 1.0, 0.4);
             put(n("post_attention_norm.weight"), &[e], 1.0, 0.4);
-            put(n("ffn_gate_inp.weight"), &[e, c.n_expert], 0.0, 1.0);
-            put(
-                n("ffn_gate_exps.weight"),
-                &[e, c.n_ff_exp, c.n_expert],
-                0.0,
-                0.6,
-            );
-            put(
-                n("ffn_up_exps.weight"),
-                &[e, c.n_ff_exp, c.n_expert],
-                0.0,
-                0.6,
-            );
-            put(
-                n("ffn_down_exps.weight"),
-                &[c.n_ff_exp, e, c.n_expert],
-                0.0,
-                0.6,
-            );
-            put(n("ffn_gate_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
-            put(n("ffn_up_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
-            put(n("ffn_down_shexp.weight"), &[c.n_ff_shexp, e], 0.0, 0.6);
-            put(n("ffn_gate_inp_shexp.weight"), &[e], 0.0, 0.6);
+            if c.n_expert == 0 {
+                put(n("ffn_gate.weight"), &[e, c.n_ff], 0.0, 0.6);
+                put(n("ffn_up.weight"), &[e, c.n_ff], 0.0, 0.6);
+                put(n("ffn_down.weight"), &[c.n_ff, e], 0.0, 0.6);
+            } else {
+                put(n("ffn_gate_inp.weight"), &[e, c.n_expert], 0.0, 1.0);
+                put(
+                    n("ffn_gate_exps.weight"),
+                    &[e, c.n_ff_exp, c.n_expert],
+                    0.0,
+                    0.6,
+                );
+                put(
+                    n("ffn_up_exps.weight"),
+                    &[e, c.n_ff_exp, c.n_expert],
+                    0.0,
+                    0.6,
+                );
+                put(
+                    n("ffn_down_exps.weight"),
+                    &[c.n_ff_exp, e, c.n_expert],
+                    0.0,
+                    0.6,
+                );
+                put(n("ffn_gate_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
+                put(n("ffn_up_shexp.weight"), &[e, c.n_ff_shexp], 0.0, 0.6);
+                put(n("ffn_down_shexp.weight"), &[c.n_ff_shexp, e], 0.0, 0.6);
+                put(n("ffn_gate_inp_shexp.weight"), &[e], 0.0, 0.6);
+            }
             if c.is_recurrent(il) {
                 if interleaved {
                     put(n("ssm_in.weight"), &[e, 2 * kd + 2 * vd], 0.0, 0.8);
@@ -2426,6 +2515,93 @@ mod tests {
             diff > 1e-3,
             "same last token, different context, same logits"
         );
+    }
+
+    /// A tiny qwen35: a dense feed-forward in every layer and tiled value
+    /// heads.
+    fn tiny_dense_config() -> Config {
+        Config {
+            arch: "qwen35".into(),
+            n_ff: 20,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_exp: 0,
+            n_ff_shexp: 0,
+            v_tiled: true,
+            ..tiny_config()
+        }
+    }
+
+    #[test]
+    fn test_qwen35_prefill_matches_token_by_token() {
+        let tensors = tiny_tensors(&tiny_dense_config(), 50, false);
+        let model = tiny_model_with(tiny_dense_config(), &tensors);
+        assert!(model.layers.iter().all(|l| matches!(l.ffn, Ffn::Dense(_))));
+        let prompt = [3u32, 17, 42, 8, 8, 25, 1, 49, 30];
+
+        let mut a = model.new_state();
+        let mut want = Vec::new();
+        for (i, &t) in prompt.iter().enumerate() {
+            if let Some(l) = model.forward(&mut a, t, i + 1 == prompt.len()).unwrap() {
+                want = l;
+            }
+        }
+        let mut b = model.new_state();
+        model.prefill(&mut b, &prompt[..4]).unwrap();
+        let got = model.prefill(&mut b, &prompt[4..]).unwrap();
+        assert_close(&got, &want);
+
+        let mut c = model.new_state();
+        let other = model.prefill(&mut c, &[40, 2, 30]).unwrap();
+        let diff: f32 = other.iter().zip(&want).map(|(x, y)| (x - y).abs()).sum();
+        assert!(
+            diff > 1e-3,
+            "same last token, different context, same logits"
+        );
+    }
+
+    /// The dense feed-forward computes down(silu(gate·h) ⊙ up·h), for one
+    /// input and for several at once.
+    #[test]
+    fn test_dense_ffn_matches_reference() {
+        let c = tiny_dense_config();
+        let tensors = tiny_tensors(&c, 50, false);
+        let model = tiny_model_with(c.clone(), &tensors);
+        let Ffn::Dense(d) = &model.layers[0].ffn else {
+            panic!("layer 0 is not dense");
+        };
+        let w = |name: &str| -> Vec<f32> {
+            let (_, data) = &tensors[name];
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect()
+        };
+        let (gate, up, down) = (
+            w("blk.0.ffn_gate.weight"),
+            w("blk.0.ffn_up.weight"),
+            w("blk.0.ffn_down.weight"),
+        );
+        let (e, ff) = (c.n_embd, c.n_ff);
+        let n = 3;
+        let h: Vec<f32> = (0..n * e).map(|i| pseudo(i as u64, 99)).collect();
+        let mut want = vec![0.0f32; n * e];
+        for t in 0..n {
+            let x = &h[t * e..][..e];
+            let act: Vec<f32> = (0..ff)
+                .map(|j| {
+                    let g: f32 = (0..e).map(|i| gate[j * e + i] * x[i]).sum();
+                    let u: f32 = (0..e).map(|i| up[j * e + i] * x[i]).sum();
+                    g / (1.0 + (-g).exp()) * u
+                })
+                .collect();
+            for o in 0..e {
+                want[t * e + o] = (0..ff).map(|j| down[o * ff + j] * act[j]).sum();
+            }
+        }
+        assert_close(&d.forward(&h, n).unwrap(), &want);
+        assert_close(&d.forward(&h[e..2 * e], 1).unwrap(), &want[e..2 * e]);
     }
 
     /// A tiny qwen4exp: 3 hyper-connection streams, separate b/a
