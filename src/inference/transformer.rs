@@ -1,5 +1,6 @@
 //! Transformer forward pass — layer-by-layer streaming inference with KV cache
 
+use crate::cuda::QMatrix;
 use crate::inference::attention::multi_head_attention_fused_rope;
 use crate::inference::feed_forward::{feed_forward, feed_forward_gpu};
 use crate::inference::kv_cache::KvCache;
@@ -17,9 +18,6 @@ use crate::ssd::streamer::SsdStreamer;
 use anyhow::{bail, Result};
 use std::time::Instant;
 use tracing::{debug, info, warn};
-
-/// Default RoPE theta base for standard LLaMA-family models
-const DEFAULT_ROPE_THETA: f32 = 10000.0;
 
 pub struct InferenceConfig {
     pub temperature: f32,
@@ -69,7 +67,7 @@ impl Default for InferenceConfig {
 }
 
 /// Build the appropriate sampler from inference configuration
-fn build_sampler(config: &InferenceConfig) -> Sampler {
+pub(crate) fn build_sampler(config: &InferenceConfig) -> Sampler {
     let sampler = match config.mirostat {
         1 => Sampler::with_mirostat(
             config.temperature,
@@ -165,6 +163,7 @@ pub fn batch_prefill_lora(
     let n_head_kv = gguf.n_head_kv() as usize;
     let head_dim = n_embd / n_head;
     let moe_config = detect_moe_config(gguf);
+    let rope_theta = gguf.rope_freq_base();
     let n_tokens = token_embeddings.len();
 
     if n_tokens == 0 {
@@ -180,10 +179,34 @@ pub fn batch_prefill_lora(
     let mut hidden_states: Vec<Vec<f32>> = token_embeddings.to_vec();
     let prefill_start = std::time::Instant::now();
     let mut load_time = std::time::Duration::ZERO;
+    let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+    // LoRA edits the decoded f32 weights, so it needs the f32 path.
+    let try_gpu_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
+
+        // Layers whose quantized weights fit in VRAM run there, never
+        // decoded to f32.
+        if try_gpu_layers {
+            if let Some(gl) = gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+                layer_batched(
+                    &gl,
+                    &gl.attn_norm,
+                    &gl.ffn_norm,
+                    &mut hidden_states,
+                    kv_cache.layer_mut(layer_idx as usize),
+                    start_position,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    rope_theta,
+                );
+                prefetcher.on_layer_done(layer_idx, streamer, gguf);
+                continue;
+            }
+        }
 
         // Load layer once
         let load_start = std::time::Instant::now();
@@ -212,6 +235,7 @@ pub fn batch_prefill_lora(
                 n_head,
                 n_head_kv,
                 head_dim,
+                rope_theta,
                 metal_compute,
             )
         {
@@ -249,7 +273,7 @@ pub fn batch_prefill_lora(
                     position,
                     kv_layer,
                     metal_compute,
-                    DEFAULT_ROPE_THETA,
+                    rope_theta,
                 );
                 // Fused: residual add + FFN RMSNorm
                 let ffn_norm_w = find_tensor_in_layer(cached, "ffn_norm.weight", layer_idx);
@@ -313,6 +337,244 @@ pub fn batch_prefill_lora(
     Ok(hidden_states.pop().unwrap_or_else(|| vec![0.0f32; n_embd]))
 }
 
+/// Where a layer's projection weights come from, for [`layer_batched`].
+/// Inputs and outputs are token-major (`n_tok` rows).
+trait LayerWeights {
+    /// Q, K and V projections of the normed inputs.
+    fn qkv(&self, xs: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>);
+    /// Attention output projection.
+    fn out(&self, attn: &[f32], n_tok: usize) -> Vec<f32>;
+    /// SwiGLU feed-forward of the normed inputs.
+    fn ffn(&self, xs: &[f32], n_tok: usize) -> Vec<f32>;
+    /// The rest of the layer after attention:
+    /// hidden += out(attn); hidden += ffn(rms_norm(hidden, ffn_norm)).
+    fn out_ffn(&self, attn: &[f32], ffn_norm: &[f32], hidden: &mut [Vec<f32>]) {
+        out_ffn_separately(self, attn, ffn_norm, hidden);
+    }
+}
+
+/// [`LayerWeights::out_ffn`] as separate output projection and FFN calls.
+fn out_ffn_separately(
+    w: &(impl LayerWeights + ?Sized),
+    attn: &[f32],
+    ffn_norm: &[f32],
+    hidden: &mut [Vec<f32>],
+) {
+    let n_tok = hidden.len();
+    let n_embd = hidden.first().map_or(0, |h| h.len());
+    let o = w.out(attn, n_tok);
+    for (i, h) in hidden.iter_mut().enumerate() {
+        for (hv, ov) in h.iter_mut().zip(&o[i * n_embd..(i + 1) * n_embd]) {
+            *hv += ov;
+        }
+    }
+    let f = w.ffn(&normed_rows(hidden, ffn_norm), n_tok);
+    for (i, h) in hidden.iter_mut().enumerate() {
+        for (hv, fv) in h.iter_mut().zip(&f[i * n_embd..(i + 1) * n_embd]) {
+            *hv += fv;
+        }
+    }
+}
+
+/// RMSNorm of each row, concatenated token-major.
+fn normed_rows(hidden: &[Vec<f32>], w: &[f32]) -> Vec<f32> {
+    let mut xs = Vec::with_capacity(hidden.len() * hidden.first().map_or(0, |h| h.len()));
+    for h in hidden {
+        let mut x = h.clone();
+        rms_norm(&mut x, w);
+        xs.extend_from_slice(&x);
+    }
+    xs
+}
+
+/// Decoded f32 weights from the layer cache: CUDA (fp16 copies in VRAM)
+/// when available, else multi-threaded CPU.
+struct F32Weights<'a> {
+    wq: &'a [f32],
+    wk: &'a [f32],
+    wv: &'a [f32],
+    wo: &'a [f32],
+    wg: &'a [f32],
+    wu: &'a [f32],
+    wd: &'a [f32],
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    compute: Option<&'a MetalCompute>,
+}
+
+impl F32Weights<'_> {
+    fn matmul(&self, w: &[f32], xs: &[f32], n_tok: usize, out: usize, inp: usize) -> Vec<f32> {
+        match self.compute {
+            Some(c) => c.matmul_f32(w, xs, n_tok, out, inp),
+            None => crate::metal::compute::matmul_f32_cpu(w, xs, n_tok, out, inp),
+        }
+    }
+}
+
+impl LayerWeights for F32Weights<'_> {
+    fn qkv(&self, xs: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        (
+            self.matmul(self.wq, xs, n_tok, self.q_dim, self.n_embd),
+            self.matmul(self.wk, xs, n_tok, self.kv_dim, self.n_embd),
+            self.matmul(self.wv, xs, n_tok, self.kv_dim, self.n_embd),
+        )
+    }
+    fn out(&self, attn: &[f32], n_tok: usize) -> Vec<f32> {
+        self.matmul(self.wo, attn, n_tok, self.n_embd, self.q_dim)
+    }
+    fn ffn(&self, xs: &[f32], n_tok: usize) -> Vec<f32> {
+        let (wg, wu, wd, n_embd) = (self.wg, self.wu, self.wd, self.n_embd);
+        match self.compute {
+            Some(c) => c.feed_forward_batched_f32(xs, n_tok, wg, wu, wd, n_embd),
+            None => {
+                crate::metal::compute::feed_forward_batched_f32_cpu(xs, n_tok, wg, wu, wd, n_embd)
+            }
+        }
+    }
+}
+
+/// A dense layer whose seven projection matrices are resident in VRAM in
+/// their GGUF format (4-bit blocks stay 4-bit), so the layer never has to
+/// be decoded to f32 in RAM. Built by [`gpu_layer`].
+struct GpuLayer<'a> {
+    cuda: &'static crate::cuda::CudaGpu,
+    q: QMatrix<'a>,
+    k: QMatrix<'a>,
+    v: QMatrix<'a>,
+    o: QMatrix<'a>,
+    gate: QMatrix<'a>,
+    up: QMatrix<'a>,
+    down: QMatrix<'a>,
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+}
+
+/// CPU fallback for a GGUF matrix, used only if a GPU call fails after the
+/// layer was found resident (e.g. a driver error turned the backend off).
+fn qmatmul_cpu(m: &QMatrix, xs: &[f32], n_tok: usize) -> Vec<f32> {
+    let w = crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols)
+        .expect("a matrix the GPU accepted can be decoded");
+    crate::metal::compute::matmul_f32_cpu(&w, xs, n_tok, m.rows, m.cols)
+}
+
+impl LayerWeights for GpuLayer<'_> {
+    fn qkv(&self, xs: &[f32], n_tok: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let ms = [self.q, self.k, self.v];
+        let mut outs = self
+            .cuda
+            .project_q(&ms, xs, n_tok)
+            .unwrap_or_else(|| ms.iter().map(|m| qmatmul_cpu(m, xs, n_tok)).collect())
+            .into_iter();
+        let mut next = || outs.next().expect("three projections");
+        (next(), next(), next())
+    }
+    fn out(&self, attn: &[f32], n_tok: usize) -> Vec<f32> {
+        self.cuda
+            .project_q(&[self.o], attn, n_tok)
+            .and_then(|mut v| v.pop())
+            .unwrap_or_else(|| qmatmul_cpu(&self.o, attn, n_tok))
+    }
+    fn ffn(&self, xs: &[f32], n_tok: usize) -> Vec<f32> {
+        if let Some(y) = self.cuda.ffn_q(&self.gate, &self.up, &self.down, xs, n_tok) {
+            return y;
+        }
+        let dec = |m: &QMatrix| {
+            crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols)
+                .expect("a matrix the GPU accepted can be decoded")
+        };
+        crate::metal::compute::feed_forward_batched_f32_cpu(
+            xs,
+            n_tok,
+            &dec(&self.gate),
+            &dec(&self.up),
+            &dec(&self.down),
+            self.gate.cols,
+        )
+    }
+    fn out_ffn(&self, attn: &[f32], ffn_norm: &[f32], hidden: &mut [Vec<f32>]) {
+        // One GPU round trip instead of two.
+        let mut flat: Vec<f32> = hidden.concat();
+        let n_embd = hidden.first().map_or(0, |h| h.len());
+        if self.cuda.out_ffn_q(
+            &self.o,
+            &self.gate,
+            &self.up,
+            &self.down,
+            ffn_norm,
+            RMS_NORM_EPS,
+            attn,
+            &mut flat,
+            hidden.len(),
+        ) {
+            for (h, row) in hidden.iter_mut().zip(flat.chunks_exact(n_embd)) {
+                h.copy_from_slice(row);
+            }
+        } else {
+            out_ffn_separately(self, attn, ffn_norm, hidden);
+        }
+    }
+}
+
+/// Layer `layer_idx` as a [`GpuLayer`], if it is a dense Llama-style layer
+/// and all seven of its projection matrices are (or can now be made)
+/// resident in VRAM. `None` → use the f32 path.
+#[allow(clippy::too_many_arguments)]
+fn gpu_layer<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    layer_idx: u32,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Option<GpuLayer<'a>> {
+    let cuda = crate::cuda::CudaGpu::global()?;
+    let tensor = |suffix: &str| gguf.find_tensor(&format!("blk.{layer_idx}.{suffix}"));
+    // GGUF dimensions are [cols, rows].
+    let mat = |suffix: &str, rows: usize, cols: usize| -> Option<QMatrix<'a>> {
+        let ti = tensor(suffix)?;
+        if ti.dimensions != [cols as u64, rows as u64] {
+            return None;
+        }
+        let m = QMatrix {
+            data: streamer.tensor_bytes(ti).ok()?,
+            dtype: ti.dtype,
+            rows,
+            cols,
+        };
+        m.is_well_formed().then_some(m)
+    };
+    let n_ff = *tensor("ffn_gate.weight")?.dimensions.get(1)? as usize;
+    let layer = GpuLayer {
+        cuda,
+        q: mat("attn_q.weight", q_dim, n_embd)?,
+        k: mat("attn_k.weight", kv_dim, n_embd)?,
+        v: mat("attn_v.weight", kv_dim, n_embd)?,
+        o: mat("attn_output.weight", n_embd, q_dim)?,
+        gate: mat("ffn_gate.weight", n_ff, n_embd)?,
+        up: mat("ffn_up.weight", n_ff, n_embd)?,
+        down: mat("ffn_down.weight", n_embd, n_ff)?,
+        attn_norm: Vec::new(),
+        ffn_norm: Vec::new(),
+    };
+    let norm = |suffix: &str| -> Option<Vec<f32>> {
+        let w = streamer.load_tensor_f32(tensor(suffix)?).ok()?;
+        (w.len() == n_embd).then_some(w)
+    };
+    let (attn_norm, ffn_norm) = (norm("attn_norm.weight")?, norm("ffn_norm.weight")?);
+    let all = [
+        layer.q, layer.k, layer.v, layer.o, layer.gate, layer.up, layer.down,
+    ];
+    if !cuda.ensure_resident(&all) {
+        return None;
+    }
+    Some(GpuLayer {
+        attn_norm,
+        ffn_norm,
+        ..layer
+    })
+}
+
 /// One layer of prefill for all prompt tokens at once: batched Q/K/V, output
 /// and FFN projections (GPU via CUDA when available, else multi-threaded
 /// CPU), with each token's causal attention computed in parallel.
@@ -329,11 +591,9 @@ fn prefill_layer_batched(
     n_head: usize,
     n_head_kv: usize,
     head_dim: usize,
+    rope_theta: f32,
     compute: Option<&MetalCompute>,
 ) -> bool {
-    use crate::metal::compute::{
-        feed_forward_batched_f32_cpu, matmul_f32_cpu, rope_f32_multi_head,
-    };
     let t = |name| find_tensor_in_layer(cached, name, layer_idx);
     let (
         Some(attn_norm),
@@ -372,25 +632,58 @@ fn prefill_layer_batched(
     {
         return false;
     }
-    let matmul = |w: &[f32], xs: &[f32], out: usize, inp: usize| match compute {
-        Some(c) => c.matmul_f32(w, xs, n_tok, out, inp),
-        None => matmul_f32_cpu(w, xs, n_tok, out, inp),
+    let weights = F32Weights {
+        wq,
+        wk,
+        wv,
+        wo,
+        wg,
+        wu,
+        wd,
+        n_embd,
+        q_dim,
+        kv_dim,
+        compute,
     };
-    let normed = |hidden: &[Vec<f32>], w: &[f32]| -> Vec<f32> {
-        let mut xs = Vec::with_capacity(n_tok * n_embd);
-        for h in hidden {
-            let mut x = h.clone();
-            rms_norm(&mut x, w);
-            xs.extend_from_slice(&x);
-        }
-        xs
-    };
+    layer_batched(
+        &weights,
+        attn_norm,
+        ffn_norm,
+        hidden,
+        kv_layer,
+        start_position,
+        n_head,
+        n_head_kv,
+        head_dim,
+        rope_theta,
+    );
+    true
+}
 
+/// One transformer layer for `hidden.len()` consecutive tokens (one for
+/// decode, the whole prompt for prefill): RMSNorm, Q/K/V, RoPE, causal
+/// attention against the KV cache (which the tokens are appended to), output
+/// projection, RMSNorm and SwiGLU FFN, both with residual adds.
+#[allow(clippy::too_many_arguments)]
+fn layer_batched(
+    weights: &impl LayerWeights,
+    attn_norm: &[f32],
+    ffn_norm: &[f32],
+    hidden: &mut [Vec<f32>],
+    kv_layer: &mut crate::inference::kv_cache::LayerKvCache,
+    start_position: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) {
+    use crate::metal::compute::rope_f32_multi_head;
+    let n_tok = hidden.len();
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
     // Attention: projections for all tokens, RoPE, append to the KV cache.
-    let xs = normed(hidden, attn_norm);
-    let mut q = matmul(wq, &xs, q_dim, n_embd);
-    let mut k = matmul(wk, &xs, kv_dim, n_embd);
-    let v = matmul(wv, &xs, kv_dim, n_embd);
+    let xs = normed_rows(hidden, attn_norm);
+    let (mut q, mut k, v) = weights.qkv(&xs, n_tok);
     for i in 0..n_tok {
         let pos = start_position + i;
         rope_f32_multi_head(
@@ -398,14 +691,14 @@ fn prefill_layer_batched(
             head_dim,
             n_head,
             pos,
-            DEFAULT_ROPE_THETA,
+            rope_theta,
         );
         rope_f32_multi_head(
             &mut k[i * kv_dim..(i + 1) * kv_dim],
             head_dim,
             n_head_kv,
             pos,
-            DEFAULT_ROPE_THETA,
+            rope_theta,
         );
     }
     let base_len = kv_layer.seq_len();
@@ -419,40 +712,39 @@ fn prefill_layer_batched(
     let mut attn = vec![0.0f32; n_tok * q_dim];
     let kv_ref = &*kv_layer;
     let work = n_tok * (base_len + n_tok) * q_dim;
-    crate::metal::compute::par_rows_by(&mut attn, q_dim, work, |first, out| {
-        for (j, o) in out.chunks_mut(q_dim).enumerate() {
-            let i = first + j;
-            let qi = &q[i * q_dim..(i + 1) * q_dim];
-            let a = crate::inference::attention::attend_cached(
-                qi,
+    if n_tok == 1 {
+        // Decode: split the one query's heads across threads instead.
+        crate::parallel::par_items(&mut attn, head_dim, work, |first, out| {
+            crate::inference::attention::attend_heads(
+                &q,
                 kv_ref,
-                base_len + i + 1,
+                base_len + 1,
                 n_head,
                 n_head_kv,
                 head_dim,
+                first,
+                out,
             );
-            o.copy_from_slice(&a);
-        }
-    });
-    let o = matmul(wo, &attn, n_embd, q_dim);
-    for (i, h) in hidden.iter_mut().enumerate() {
-        for (hv, ov) in h.iter_mut().zip(&o[i * n_embd..(i + 1) * n_embd]) {
-            *hv += ov;
-        }
+        });
+    } else {
+        crate::metal::compute::par_rows_by(&mut attn, q_dim, work, |first, out| {
+            for (j, o) in out.chunks_mut(q_dim).enumerate() {
+                let i = first + j;
+                let qi = &q[i * q_dim..(i + 1) * q_dim];
+                let a = crate::inference::attention::attend_cached(
+                    qi,
+                    kv_ref,
+                    base_len + i + 1,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                );
+                o.copy_from_slice(&a);
+            }
+        });
     }
-
-    // Feed-forward.
-    let xs = normed(hidden, ffn_norm);
-    let f = match compute {
-        Some(c) => c.feed_forward_batched_f32(&xs, n_tok, wg, wu, wd, n_embd),
-        None => feed_forward_batched_f32_cpu(&xs, n_tok, wg, wu, wd, n_embd),
-    };
-    for (i, h) in hidden.iter_mut().enumerate() {
-        for (hv, fv) in h.iter_mut().zip(&f[i * n_embd..(i + 1) * n_embd]) {
-            *hv += fv;
-        }
-    }
-    true
+    // Output projection and feed-forward, each with its residual add.
+    weights.out_ffn(&attn, ffn_norm, hidden);
 }
 
 /// Run transformer forward pass (public entry point for speculative decoding)
@@ -502,15 +794,40 @@ fn forward_pass(
     let n_head_kv = gguf.n_head_kv() as usize;
     let head_dim = n_embd / n_head;
     let moe_config = detect_moe_config(gguf);
+    let rope_theta = gguf.rope_freq_base();
 
     // Initialize Metal compute once for the entire forward pass
     // Shared: creating these per call recompiled shaders for every token on macOS.
     let metal_compute = MetalCompute::shared();
     let metal_gpu = MetalGpu::shared();
+    let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+    // LoRA edits the decoded f32 weights, so it needs the f32 path.
+    let try_gpu_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
         prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
+
+        // Layers whose quantized weights fit in VRAM run there, never
+        // decoded to f32.
+        if try_gpu_layers {
+            if let Some(gl) = gpu_layer(gguf, streamer, layer_idx, n_embd, q_dim, kv_dim) {
+                layer_batched(
+                    &gl,
+                    &gl.attn_norm,
+                    &gl.ffn_norm,
+                    std::slice::from_mut(hidden_state),
+                    kv_cache.layer_mut(layer_idx as usize),
+                    position,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    rope_theta,
+                );
+                prefetcher.on_layer_done(layer_idx, streamer, gguf);
+                continue;
+            }
+        }
 
         // Load layer into cache if not present
         if layer_cache.get(layer_idx).is_none() {
@@ -549,7 +866,7 @@ fn forward_pass(
                 position,
                 kv_layer,
                 metal_compute,
-                DEFAULT_ROPE_THETA,
+                rope_theta,
             );
             // Fused: residual add + FFN RMSNorm (eliminates clone + separate norm)
             let ffn_norm_w = find_tensor_in_layer(cached, "ffn_norm.weight", layer_idx);
@@ -778,10 +1095,13 @@ fn apply_lora_to_layer(cached: &mut CachedLayer, lora: &mut LoraManager) {
     }
 }
 
+/// Epsilon of every RMSNorm in the Llama-family path.
+const RMS_NORM_EPS: f32 = 1e-5;
+
 /// RMS Normalization in-place
 #[allow(clippy::ptr_arg)]
 pub fn rms_norm(x: &mut Vec<f32>, weight: &[f32]) {
-    crate::metal::compute::rmsnorm_f32_fast(x, weight, 1e-5);
+    crate::metal::compute::rmsnorm_f32_fast(x, weight, RMS_NORM_EPS);
 }
 
 /// Generate text token by token with KV cache
@@ -1205,6 +1525,9 @@ mod tests {
 
     /// The batched prefill layer must match running the tokens one by one
     /// through the per-token path, including after earlier cached tokens.
+    /// Mistral v0.2's base, so the batched path must really use its argument.
+    const TEST_ROPE_THETA: f32 = 1_000_000.0;
+
     #[test]
     fn test_prefill_layer_batched_matches_per_token() {
         let (n_embd, n_head, n_head_kv, n_ff) = (64, 4, 2, 96);
@@ -1257,7 +1580,7 @@ mod tests {
                 pos,
                 &mut kv_ref,
                 None,
-                DEFAULT_ROPE_THETA,
+                TEST_ROPE_THETA,
             );
             let f_in = crate::metal::compute::fused_post_attn_norm_f32_cpu(
                 &mut h,
@@ -1282,18 +1605,159 @@ mod tests {
         for (i, h) in past.iter_mut().enumerate() {
             let mut one = vec![h.clone()];
             assert!(prefill_layer_batched(
-                &layer, 0, &mut one, &mut kv, i, n_head, n_head_kv, head_dim, None
+                &layer,
+                0,
+                &mut one,
+                &mut kv,
+                i,
+                n_head,
+                n_head_kv,
+                head_dim,
+                TEST_ROPE_THETA,
+                None
             ));
             *h = one.pop().unwrap();
         }
         let mut batch: Vec<Vec<f32>> = tokens[n_past..].to_vec();
         assert!(prefill_layer_batched(
-            &layer, 0, &mut batch, &mut kv, n_past, n_head, n_head_kv, head_dim, None
+            &layer,
+            0,
+            &mut batch,
+            &mut kv,
+            n_past,
+            n_head,
+            n_head_kv,
+            head_dim,
+            TEST_ROPE_THETA,
+            None
         ));
         assert_eq!(kv.seq_len(), n_past + n_tok);
         for (t, got) in past.iter().chain(&batch).enumerate() {
             for (g, w) in got.iter().zip(&want[t]) {
                 assert!((g - w).abs() < 1e-4, "token {t}: got {g}, want {w}");
+            }
+        }
+    }
+
+    /// The GPU path (quantized weights in VRAM, fused output+FFN call) and
+    /// the f32 path give the same layer output for the same weights, for
+    /// single tokens (decode) and a batch (prefill).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_gpu_layer_matches_f32_layer() {
+        use crate::cuda::random_quant_matrix;
+        use crate::model::gguf::GgmlType;
+        let Some(cuda) = crate::cuda::CudaGpu::global() else {
+            eprintln!("skipping: no CUDA GPU");
+            return;
+        };
+        let (n_embd, n_head, n_head_kv, head_dim, n_ff) = (256, 4, 2, 64, 512);
+        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+        let shapes = [
+            (GgmlType::Q4K, q_dim, n_embd),
+            (GgmlType::Q4K, kv_dim, n_embd),
+            (GgmlType::Q6K, kv_dim, n_embd),
+            (GgmlType::Q4K, n_embd, q_dim),
+            (GgmlType::Q4K, n_ff, n_embd),
+            (GgmlType::Q4_0, n_ff, n_embd),
+            (GgmlType::Q6K, n_embd, n_ff),
+        ];
+        let blobs: Vec<Vec<u8>> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, r, c))| random_quant_matrix(t, r, c, 100 + i as u64))
+            .collect();
+        let m = |i: usize| QMatrix {
+            data: &blobs[i],
+            dtype: shapes[i].0,
+            rows: shapes[i].1,
+            cols: shapes[i].2,
+        };
+        let dec: Vec<Vec<f32>> = (0..7)
+            .map(|i| {
+                let q = m(i);
+                crate::model::dequant::dequantize(q.data, q.dtype, q.rows * q.cols).unwrap()
+            })
+            .collect();
+        let attn_norm = data(n_embd, 7);
+        let ffn_norm = data(n_embd, 8);
+        let gpu = GpuLayer {
+            cuda,
+            q: m(0),
+            k: m(1),
+            v: m(2),
+            o: m(3),
+            gate: m(4),
+            up: m(5),
+            down: m(6),
+            attn_norm: attn_norm.clone(),
+            ffn_norm: ffn_norm.clone(),
+        };
+        let cpu = F32Weights {
+            wq: &dec[0],
+            wk: &dec[1],
+            wv: &dec[2],
+            wo: &dec[3],
+            wg: &dec[4],
+            wu: &dec[5],
+            wd: &dec[6],
+            n_embd,
+            q_dim,
+            kv_dim,
+            compute: None,
+        };
+        let tokens: Vec<Vec<f32>> = (0..8).map(|t| data(n_embd, 200 + t)).collect();
+        type RunLayer<'a> =
+            dyn Fn(&mut [Vec<f32>], &mut crate::inference::kv_cache::LayerKvCache, usize) + 'a;
+        let run = |w: &RunLayer| {
+            let mut kv = crate::inference::kv_cache::LayerKvCache::new(n_head_kv, head_dim);
+            let mut out = Vec::new();
+            // Three single tokens, then a batch of five.
+            for (pos, t) in tokens[..3].iter().enumerate() {
+                let mut h = vec![t.clone()];
+                w(&mut h, &mut kv, pos);
+                out.extend(h);
+            }
+            let mut batch = tokens[3..].to_vec();
+            w(&mut batch, &mut kv, 3);
+            out.extend(batch);
+            out
+        };
+        let got = run(&|h, kv, pos| {
+            layer_batched(
+                &gpu,
+                &attn_norm,
+                &ffn_norm,
+                h,
+                kv,
+                pos,
+                n_head,
+                n_head_kv,
+                head_dim,
+                TEST_ROPE_THETA,
+            )
+        });
+        let want = run(&|h, kv, pos| {
+            layer_batched(
+                &cpu,
+                &attn_norm,
+                &ffn_norm,
+                h,
+                kv,
+                pos,
+                n_head,
+                n_head_kv,
+                head_dim,
+                TEST_ROPE_THETA,
+            )
+        });
+        for (t, (g, w)) in got.iter().zip(&want).enumerate() {
+            let scale = w.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (a, b) in g.iter().zip(w) {
+                assert!(
+                    (a - b).abs() <= 1e-4 * scale,
+                    "token {t}: gpu {a} vs cpu {b}"
+                );
             }
         }
     }
@@ -1308,7 +1772,7 @@ mod tests {
         let mut kv = crate::inference::kv_cache::LayerKvCache::new(1, 4);
         let mut h = vec![vec![1.0f32; 4]];
         assert!(!prefill_layer_batched(
-            &layer, 0, &mut h, &mut kv, 0, 1, 1, 4, None
+            &layer, 0, &mut h, &mut kv, 0, 1, 1, 4, 10000.0, None
         ));
         assert_eq!(kv.seq_len(), 0);
         assert_eq!(h[0], vec![1.0f32; 4]);

@@ -365,6 +365,17 @@ impl GgufFile {
     }
 
     /// Get number of KV heads
+    /// RoPE frequency base (`{arch}.rope.freq_base`): 10000 for Llama 1/2,
+    /// 500000 for Llama 3, 1000000 for Mistral v0.2. Defaults to 10000.
+    pub fn rope_freq_base(&self) -> f32 {
+        let arch = self.architecture();
+        self.metadata
+            .get(&format!("{}.rope.freq_base", arch))
+            .and_then(|v| v.as_f32())
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(10000.0)
+    }
+
     pub fn n_head_kv(&self) -> u32 {
         let arch = self.architecture();
         self.metadata
@@ -501,6 +512,34 @@ fn read_metadata_value_typed<R: Read>(reader: &mut R, value_type: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::MetadataValue as V;
+
+    fn with_metadata(kv: &[(&str, V)]) -> super::GgufFile {
+        super::GgufFile {
+            header: super::GgufHeader {
+                version: 3,
+                tensor_count: 0,
+                metadata_kv_count: kv.len() as u64,
+            },
+            metadata: kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            tensors: Vec::new(),
+            data_offset: 0,
+            file_size: 0,
+        }
+    }
+
+    #[test]
+    fn test_rope_freq_base_per_architecture() {
+        let arch = |a: &str| ("general.architecture", V::String(a.into()));
+        let mistral = with_metadata(&[arch("llama"), ("llama.rope.freq_base", V::Float32(1e6))]);
+        assert_eq!(mistral.rope_freq_base(), 1e6);
+        let llama2 = with_metadata(&[arch("llama")]);
+        assert_eq!(llama2.rope_freq_base(), 10000.0);
+        // A base stored under another architecture's key is not used.
+        let other = with_metadata(&[arch("gemma"), ("llama.rope.freq_base", V::Float32(1e6))]);
+        assert_eq!(other.rope_freq_base(), 10000.0);
+        let bad = with_metadata(&[arch("llama"), ("llama.rope.freq_base", V::Float32(0.0))]);
+        assert_eq!(bad.rope_freq_base(), 10000.0);
+    }
 
     #[test]
     fn test_integer_accessors_accept_every_width() {

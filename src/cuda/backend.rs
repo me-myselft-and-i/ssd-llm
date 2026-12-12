@@ -1,11 +1,12 @@
 //! cudarc-based implementation of the CUDA backend (feature `cuda`).
 
 use super::cache::{weight_key, WeightCache, WeightKey};
-use super::MIN_GPU_ELEMENTS;
+use super::{QMatrix, MIN_GPU_ELEMENTS};
+use crate::model::gguf::GgmlType;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError,
-    LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashSet;
@@ -25,6 +26,72 @@ const TOKEN_CHUNK: usize = 256;
 const STAGING_ELEMS: usize = 16 << 20;
 /// Smallest f32 magnitude that rounds to infinity in fp16.
 const F16_OVERFLOW: f32 = 65520.0;
+/// Must match QTOK_TILE in kernels.cu.
+const QTOK_TILE: usize = 8;
+/// Weights per superblock of the quantized kernels; in_dim must be a multiple.
+const QK_SUPER: usize = 256;
+
+/// Quantized formats with GPU kernels, in the order of `QUANT_KERNELS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QFmt {
+    Q4_0,
+    Q8_0,
+    Q4K,
+    Q5K,
+    Q6K,
+}
+
+/// Kernel name suffixes, indexed by `QFmt as usize`.
+const QFMT_NAMES: [&str; 5] = ["q4_0", "q8_0", "q4_k", "q5_k", "q6_k"];
+
+impl QFmt {
+    fn of(dtype: GgmlType) -> Option<Self> {
+        Some(match dtype {
+            GgmlType::Q4_0 => Self::Q4_0,
+            GgmlType::Q8_0 => Self::Q8_0,
+            GgmlType::Q4K => Self::Q4K,
+            GgmlType::Q5K => Self::Q5K,
+            GgmlType::Q6K => Self::Q6K,
+            _ => return None,
+        })
+    }
+}
+
+/// A weight in VRAM: fp16, or the original quantized blocks.
+enum DevWeight {
+    F16(CudaSlice<u16>),
+    /// Raw GGUF blocks, held as u16 so they can go through the fp16 staging
+    /// buffers (every block size with a kernel is even).
+    Quant {
+        buf: CudaSlice<u16>,
+        fmt: QFmt,
+    },
+}
+
+/// The format a matrix is kept in on the GPU: its own, when there is a
+/// kernel for it and its rows are whole superblocks; otherwise fp16.
+fn device_format(m: &QMatrix) -> Option<QFmt> {
+    QFmt::of(m.dtype).filter(|_| m.cols.is_multiple_of(QK_SUPER) && m.data.len().is_multiple_of(2))
+}
+
+fn device_bytes(m: &QMatrix) -> usize {
+    match device_format(m) {
+        Some(_) => m.data.len(),
+        None => m.rows * m.cols * 2,
+    }
+}
+
+/// Cache key of a GGUF matrix: where it is mapped and its shape. Mapped files
+/// stay at one address while open, so this is stable across tokens and
+/// costs nothing to compute. The tag keeps it apart from `weight_key`'s
+/// content hashes of decoded f32 weights.
+fn qmatrix_key(m: &QMatrix) -> WeightKey {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("gguf-matrix", m.data.as_ptr() as usize, m.data.len()).hash(&mut h);
+    (format!("{:?}", m.dtype), m.rows, m.cols).hash(&mut h);
+    (m.data.len(), h.finish())
+}
 
 static GLOBAL: OnceLock<Result<CudaGpu, String>> = OnceLock::new();
 
@@ -45,7 +112,11 @@ struct Inner {
     gate_up: CudaFunction,
     matmul: CudaFunction,
     silu_mul: CudaFunction,
-    cache: WeightCache<CudaSlice<u16>>,
+    add: CudaFunction,
+    rms_norm: CudaFunction,
+    /// `[matvec, matmul]` for each `QFmt`.
+    qkernels: Vec<[CudaFunction; 2]>,
+    cache: WeightCache<DevWeight>,
     /// Tensors that overflow fp16; computed on the CPU so they are not
     /// re-converted on every call.
     rejected: HashSet<WeightKey>,
@@ -294,26 +365,194 @@ impl CudaGpu {
                 let mut out = g.stream.alloc_zeros::<f32>(nt * n_embd)?;
                 g.launch_matmul(g.weight(&kg), &x_dev, &mut gate, n_ff, n_embd, nt)?;
                 g.launch_matmul(g.weight(&ku), &x_dev, &mut up, n_ff, n_embd, nt)?;
-                let len = (nt * n_ff) as i32;
-                let mut b = g.stream.launch_builder(&g.silu_mul);
-                b.arg(&mut gate).arg(&up).arg(&len);
-                let cfg = LaunchConfig {
-                    grid_dim: (
-                        (nt * n_ff).div_ceil(THREADS_PER_BLOCK as usize) as u32,
-                        1,
-                        1,
-                    ),
-                    block_dim: (THREADS_PER_BLOCK, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                // SAFETY: argument types and order match `silu_mul`; both
-                // buffers hold `len` elements.
-                unsafe { b.launch(cfg) }?;
+                g.launch_silu_mul(&mut gate, &up, nt * n_ff)?;
                 g.launch_matmul(g.weight(&kd), &gate, &mut out, n_embd, n_ff, nt)?;
                 y.extend(g.stream.clone_dtoh(&out)?);
             }
             Ok(Some(y))
         })
+    }
+
+    /// Make every matrix in `ms` resident in VRAM, uploading the ones that
+    /// aren't. Returns `false`, uploading nothing, if they don't all fit: a
+    /// layer is only worth running on the GPU when all of its weights are
+    /// there, and a partly uploaded layer would just take space.
+    pub fn ensure_resident(&self, ms: &[QMatrix]) -> bool {
+        if ms.is_empty() || !ms.iter().all(QMatrix::is_well_formed) {
+            return false;
+        }
+        self.run(|g| {
+            let missing: usize = ms
+                .iter()
+                .filter(|m| !g.cache.contains(&qmatrix_key(m)))
+                .map(device_bytes)
+                .sum();
+            if missing > 0 && !g.cache.can_admit(missing) {
+                return Ok(Some(false));
+            }
+            for m in ms {
+                if g.resident_q(m)?.is_none() {
+                    return Ok(Some(false));
+                }
+            }
+            Ok(Some(true))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Several projections of the same inputs: for each matrix in `ms`
+    /// (all with the same `cols`), y_t = W × x_t for the `n_tok` token-major
+    /// vectors in `xs`. Returns one token-major output per matrix, or `None`
+    /// → compute on the CPU. All outputs come back in one copy: on Windows
+    /// every round trip to the GPU costs far more than a small kernel.
+    pub fn project_q(&self, ms: &[QMatrix], xs: &[f32], n_tok: usize) -> Option<Vec<Vec<f32>>> {
+        let in_dim = ms.first()?.cols;
+        if n_tok == 0
+            || xs.len() < n_tok * in_dim
+            || !ms.iter().all(|m| m.cols == in_dim && m.is_well_formed())
+        {
+            return None;
+        }
+        let total_rows: usize = ms.iter().map(|m| m.rows).sum();
+        self.run(|g| {
+            let mut keys = Vec::with_capacity(ms.len());
+            for m in ms {
+                let Some(k) = g.resident_q(m)? else {
+                    return Ok(None);
+                };
+                keys.push(k);
+            }
+            let mut outs: Vec<Vec<f32>> = ms
+                .iter()
+                .map(|m| Vec::with_capacity(n_tok * m.rows))
+                .collect();
+            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                let nt = TOKEN_CHUNK.min(n_tok - t0);
+                let x_dev = g.stream.clone_htod(&xs[t0 * in_dim..(t0 + nt) * in_dim])?;
+                // SAFETY: every element is written by the launches below.
+                let mut y = unsafe { g.stream.alloc::<f32>(nt * total_rows) }?;
+                let mut at = 0;
+                for (m, k) in ms.iter().zip(&keys) {
+                    let len = nt * m.rows;
+                    let mut part = y.slice_mut(at..at + len);
+                    g.launch_w(g.dev(k), &x_dev.slice(..), &mut part, m.rows, in_dim, nt)?;
+                    at += len;
+                }
+                let host = g.stream.clone_dtoh(&y)?;
+                let mut at = 0;
+                for (out, m) in outs.iter_mut().zip(ms) {
+                    out.extend_from_slice(&host[at..at + nt * m.rows]);
+                    at += nt * m.rows;
+                }
+            }
+            Ok(Some(outs))
+        })
+    }
+
+    /// SwiGLU FFN on GGUF matrices: down × (silu(gate × x_t) ⊙ (up × x_t))
+    /// for the `n_tok` token-major vectors in `xs`. The intermediate stays on
+    /// the GPU. `None` → compute on the CPU.
+    pub fn ffn_q(
+        &self,
+        gate: &QMatrix,
+        up: &QMatrix,
+        down: &QMatrix,
+        xs: &[f32],
+        n_tok: usize,
+    ) -> Option<Vec<f32>> {
+        let (n_ff, n_embd) = (gate.rows, gate.cols);
+        if n_tok == 0 || xs.len() < n_tok * n_embd || !ffn_shapes_ok(gate, up, down) {
+            return None;
+        }
+        self.run(|g| {
+            let Some(ks) = g.resident_ffn(gate, up, down)? else {
+                return Ok(None);
+            };
+            let mut y = Vec::with_capacity(n_tok * n_embd);
+            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                let nt = TOKEN_CHUNK.min(n_tok - t0);
+                let x_dev = g.stream.clone_htod(&xs[t0 * n_embd..(t0 + nt) * n_embd])?;
+                // SAFETY: written in full by the FFN's down projection.
+                let mut out = unsafe { g.stream.alloc::<f32>(nt * n_embd) }?;
+                g.ffn_dev(
+                    &ks,
+                    &x_dev.slice(..),
+                    &mut out.slice_mut(..),
+                    n_ff,
+                    n_embd,
+                    nt,
+                )?;
+                y.extend(g.stream.clone_dtoh(&out)?);
+            }
+            Ok(Some(y))
+        })
+    }
+
+    /// The second half of a transformer layer in one GPU round trip, for
+    /// `n_tok` token-major rows of `hidden` (n_embd each) and of `attn`
+    /// (the attention heads' output, `o.cols` each):
+    ///
+    /// hidden += O × attn;  hidden += FFN(rms_norm(hidden, ffn_norm))
+    ///
+    /// Returns `false`, leaving `hidden` untouched, if it can't run on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn out_ffn_q(
+        &self,
+        o: &QMatrix,
+        gate: &QMatrix,
+        up: &QMatrix,
+        down: &QMatrix,
+        ffn_norm: &[f32],
+        eps: f32,
+        attn: &[f32],
+        hidden: &mut [f32],
+        n_tok: usize,
+    ) -> bool {
+        let (n_ff, n_embd, q_dim) = (gate.rows, gate.cols, o.cols);
+        if n_tok == 0
+            || o.rows != n_embd
+            || !o.is_well_formed()
+            || !ffn_shapes_ok(gate, up, down)
+            || ffn_norm.len() != n_embd
+            || attn.len() < n_tok * q_dim
+            || hidden.len() < n_tok * n_embd
+        {
+            return false;
+        }
+        self.run(|g| {
+            let Some(ko) = g.resident_q(o)? else {
+                return Ok(None);
+            };
+            let Some(ks) = g.resident_ffn(gate, up, down)? else {
+                return Ok(None);
+            };
+            let mut result = Vec::with_capacity(n_tok * n_embd);
+            for t0 in (0..n_tok).step_by(TOKEN_CHUNK) {
+                let nt = TOKEN_CHUNK.min(n_tok - t0);
+                let (n, na) = (nt * n_embd, nt * q_dim);
+                // One upload: every host-device copy is a round trip.
+                let mut packed = Vec::with_capacity(n + na + n_embd);
+                packed.extend_from_slice(&hidden[t0 * n_embd..t0 * n_embd + n]);
+                packed.extend_from_slice(&attn[t0 * q_dim..t0 * q_dim + na]);
+                packed.extend_from_slice(ffn_norm);
+                let up = g.stream.clone_htod(&packed)?;
+                let a = up.slice(n..n + na);
+                let norm = up.slice(n + na..);
+                let mut h = g.stream.clone_dtod(&up.slice(..n))?;
+                // SAFETY: each buffer is written in full before it is read.
+                let mut tmp = unsafe { g.stream.alloc::<f32>(n) }?;
+                let mut xs = unsafe { g.stream.alloc::<f32>(n) }?;
+                g.launch_w(g.dev(&ko), &a, &mut tmp.slice_mut(..), n_embd, q_dim, nt)?;
+                g.launch_add(&mut h, &tmp, n)?;
+                g.launch_rms_norm(&h, &norm, &mut xs, n_embd, nt, eps)?;
+                g.ffn_dev(&ks, &xs.slice(..), &mut tmp.slice_mut(..), n_ff, n_embd, nt)?;
+                g.launch_add(&mut h, &tmp, n)?;
+                result.extend(g.stream.clone_dtoh(&h)?);
+            }
+            Ok(Some(result))
+        })
+        .map(|r| hidden[..r.len()].copy_from_slice(&r))
+        .is_some()
     }
 
     /// Lock the context, run `f`, and turn driver errors into a permanent CPU
@@ -345,10 +584,9 @@ impl Inner {
         }
         let stream = self.stream.clone();
         let staging = self.staging.as_mut();
-        match self
-            .cache
-            .ensure(key, w.len() * 2, || upload_f16(&stream, staging, w))
-        {
+        match self.cache.ensure(key, w.len() * 2, || {
+            upload_f16(&stream, staging, w).map(DevWeight::F16)
+        }) {
             Ok(true) => Ok(Some(key)),
             Ok(false) => Ok(None),
             Err(UploadError::NotFp16) => {
@@ -360,9 +598,89 @@ impl Inner {
     }
 
     fn weight(&self, key: &WeightKey) -> &CudaSlice<u16> {
+        match self.dev(key) {
+            DevWeight::F16(b) => b,
+            DevWeight::Quant { .. } => unreachable!("f32 weights are stored as fp16"),
+        }
+    }
+
+    fn dev(&self, key: &WeightKey) -> &DevWeight {
         self.cache
             .get(key)
             .expect("weight resident for the current op")
+    }
+
+    /// Make a GGUF matrix resident in VRAM. `Ok(None)` if it can't be cached
+    /// right now.
+    fn resident_q(&mut self, m: &QMatrix) -> Result<Option<WeightKey>, DriverError> {
+        let key = qmatrix_key(m);
+        if self.rejected.contains(&key) {
+            return Ok(None);
+        }
+        let stream = self.stream.clone();
+        let staging = self.staging.as_mut();
+        match self
+            .cache
+            .ensure(key, device_bytes(m), || upload_q(&stream, staging, m))
+        {
+            Ok(true) => Ok(Some(key)),
+            Ok(false) => Ok(None),
+            Err(UploadError::NotFp16) => {
+                self.rejected.insert(key);
+                Ok(None)
+            }
+            Err(UploadError::Driver(e)) => Err(e),
+        }
+    }
+
+    /// y = W × x for `n_tok` token-major inputs, whatever format W is in.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_w(
+        &self,
+        w: &DevWeight,
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+        out_dim: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> Result<(), DriverError> {
+        assert!(x.len() >= n_tok * in_dim && y.len() >= n_tok * out_dim);
+        match w {
+            DevWeight::F16(w) => {
+                let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
+                if n_tok == 1 {
+                    let mut b = self.stream.launch_builder(&self.matvec);
+                    b.arg(w).arg(x).arg(y).arg(&out_i).arg(&in_i);
+                    // SAFETY: argument types and order match `matvec_f16w`;
+                    // w holds out_dim*in_dim elements, x in_dim, y out_dim.
+                    unsafe { b.launch(rows_cfg(out_dim)) }?;
+                } else {
+                    let mut b = self.stream.launch_builder(&self.matmul);
+                    b.arg(w).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
+                    // SAFETY: argument types and order match `matmul_f16w`;
+                    // w holds out_dim*in_dim elements, x n_tok*in_dim and y
+                    // n_tok*out_dim (asserted above).
+                    unsafe { b.launch(tiled_cfg(out_dim, n_tok, TOK_TILE)) }?;
+                }
+                Ok(())
+            }
+            DevWeight::Quant { buf, fmt } => {
+                let [matvec, matmul] = &self.qkernels[*fmt as usize];
+                let (f, cfg) = if n_tok == 1 {
+                    (matvec, rows_cfg(out_dim))
+                } else {
+                    (matmul, tiled_cfg(out_dim, n_tok, QTOK_TILE))
+                };
+                let (out_i, in_i, nt_i) = (out_dim as i32, in_dim as i32, n_tok as i32);
+                let mut b = self.stream.launch_builder(f);
+                b.arg(buf).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
+                // SAFETY: argument types and order match the `QUANT_KERNELS`
+                // kernels; buf holds out_dim rows of in_dim weights in `fmt`
+                // (in_dim % 256 == 0), x n_tok*in_dim and y n_tok*out_dim.
+                unsafe { b.launch(cfg) }?;
+                Ok(())
+            }
+        }
     }
 
     fn launch_matvec(
@@ -396,17 +714,133 @@ impl Inner {
         b.arg(w).arg(x).arg(y).arg(&out_i).arg(&in_i).arg(&nt_i);
         // SAFETY: argument types and order match `matmul_f16w`; w holds
         // out_dim*in_dim elements, x n_tok*in_dim, y n_tok*out_dim.
-        unsafe { b.launch(matmul_cfg(out_dim, n_tok)) }?;
+        unsafe { b.launch(tiled_cfg(out_dim, n_tok, TOK_TILE)) }?;
         Ok(())
     }
 }
 
-/// One warp per output row, `n_tok.div_ceil(TOK_TILE)` token tiles in y.
-fn matmul_cfg(rows: usize, n_tok: usize) -> LaunchConfig {
+/// Gate, up and down of one SwiGLU FFN: n_ff × n_embd, n_ff × n_embd and
+/// n_embd × n_ff.
+fn ffn_shapes_ok(gate: &QMatrix, up: &QMatrix, down: &QMatrix) -> bool {
+    let (n_ff, n_embd) = (gate.rows, gate.cols);
+    (up.rows, up.cols) == (n_ff, n_embd)
+        && (down.rows, down.cols) == (n_embd, n_ff)
+        && [gate, up, down].iter().all(|m| m.is_well_formed())
+}
+
+impl Inner {
+    fn resident_ffn(
+        &mut self,
+        gate: &QMatrix,
+        up: &QMatrix,
+        down: &QMatrix,
+    ) -> Result<Option<[WeightKey; 3]>, DriverError> {
+        Ok(
+            match (
+                self.resident_q(gate)?,
+                self.resident_q(up)?,
+                self.resident_q(down)?,
+            ) {
+                (Some(g), Some(u), Some(d)) => Some([g, u, d]),
+                _ => None,
+            },
+        )
+    }
+
+    /// out = down × (silu(gate × x) ⊙ (up × x)) for `nt` tokens, on device.
+    fn ffn_dev(
+        &self,
+        [kg, ku, kd]: &[WeightKey; 3],
+        x: &CudaView<f32>,
+        out: &mut CudaViewMut<f32>,
+        n_ff: usize,
+        n_embd: usize,
+        nt: usize,
+    ) -> Result<(), DriverError> {
+        // SAFETY: both are written in full by the gate/up projections.
+        let mut gy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
+        let mut uy = unsafe { self.stream.alloc::<f32>(nt * n_ff) }?;
+        self.launch_w(self.dev(kg), x, &mut gy.slice_mut(..), n_ff, n_embd, nt)?;
+        self.launch_w(self.dev(ku), x, &mut uy.slice_mut(..), n_ff, n_embd, nt)?;
+        self.launch_silu_mul(&mut gy, &uy, nt * n_ff)?;
+        self.launch_w(self.dev(kd), &gy.slice(..), out, n_embd, n_ff, nt)
+    }
+
+    /// In place: h += o over the first `n` elements.
+    fn launch_add(
+        &self,
+        h: &mut CudaSlice<f32>,
+        o: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), DriverError> {
+        assert!(h.len() >= n && o.len() >= n);
+        let len = n as i32;
+        let mut b = self.stream.launch_builder(&self.add);
+        b.arg(h).arg(o).arg(&len);
+        // SAFETY: argument types and order match `add_inplace`; both buffers
+        // hold at least `n` elements (checked above).
+        unsafe { b.launch(elementwise_cfg(n)) }?;
+        Ok(())
+    }
+
+    /// y = rms_norm(x) * w for `nt` rows of `n`.
+    fn launch_rms_norm(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaView<f32>,
+        y: &mut CudaSlice<f32>,
+        n: usize,
+        nt: usize,
+        eps: f32,
+    ) -> Result<(), DriverError> {
+        assert!(x.len() >= n * nt && y.len() >= n * nt && w.len() >= n);
+        let n_i = n as i32;
+        let mut b = self.stream.launch_builder(&self.rms_norm);
+        b.arg(x).arg(w).arg(y).arg(&n_i).arg(&eps);
+        let cfg = LaunchConfig {
+            grid_dim: (nt as u32, 1, 1),
+            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: argument types and order match `rms_norm_rows` (one
+        // 256-thread block per row); sizes checked above.
+        unsafe { b.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// In place: g = silu(g) ⊙ u over the first `n` elements.
+    fn launch_silu_mul(
+        &self,
+        g: &mut CudaSlice<f32>,
+        u: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), DriverError> {
+        assert!(g.len() >= n && u.len() >= n);
+        let len = n as i32;
+        let mut b = self.stream.launch_builder(&self.silu_mul);
+        b.arg(g).arg(u).arg(&len);
+        // SAFETY: argument types and order match `silu_mul`; both buffers
+        // hold at least `n` elements (checked above).
+        unsafe { b.launch(elementwise_cfg(n)) }?;
+        Ok(())
+    }
+}
+
+/// One thread per element.
+fn elementwise_cfg(n: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (n.div_ceil(THREADS_PER_BLOCK as usize) as u32, 1, 1),
+        block_dim: (THREADS_PER_BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// One warp per output row, `n_tok.div_ceil(tile)` token tiles in y.
+fn tiled_cfg(rows: usize, n_tok: usize, tile: usize) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (
             rows.div_ceil(ROWS_PER_BLOCK) as u32,
-            n_tok.div_ceil(TOK_TILE) as u32,
+            n_tok.div_ceil(tile) as u32,
             1,
         ),
         block_dim: (THREADS_PER_BLOCK, 1, 1),
@@ -437,28 +871,80 @@ fn upload_f16(
             .clone_htod(h.reinterpret_cast())
             .map_err(UploadError::Driver);
     };
+    upload_staged(stream, st, w.len(), |first, dst| {
+        to_f16(&w[first..first + dst.len()], dst.reinterpret_cast_mut())
+    })
+}
+
+/// Copy `n` u16 values to a new device buffer through the two pinned
+/// staging buffers. `fill(first, dst)` writes values `first..first +
+/// dst.len()` into pinned memory, so filling one piece overlaps with the
+/// copy of the previous one; it returns `false` to abort the upload.
+fn upload_staged(
+    stream: &Arc<CudaStream>,
+    st: &mut Staging,
+    n: usize,
+    fill: impl Fn(usize, &mut [u16]) -> bool,
+) -> Result<CudaSlice<u16>, UploadError> {
     // SAFETY: every element is written by the copies below before use.
-    let mut dst = unsafe { stream.alloc::<u16>(w.len()) }.map_err(UploadError::Driver)?;
-    for (i, src) in w.chunks(STAGING_ELEMS).enumerate() {
+    let mut dst = unsafe { stream.alloc::<u16>(n) }.map_err(UploadError::Driver)?;
+    for (i, at) in (0..n).step_by(STAGING_ELEMS).enumerate() {
+        let len = STAGING_ELEMS.min(n - at);
         let slot = i % 2;
         // Wait until the GPU has finished reading this buffer's last piece.
         st.copied[slot].synchronize().map_err(UploadError::Driver)?;
         let buf = st.bufs[slot].as_mut_slice().map_err(UploadError::Driver)?;
-        let buf = &mut buf[..src.len()];
-        if !to_f16(src, buf.reinterpret_cast_mut()) {
+        let buf = &mut buf[..len];
+        if !fill(at, buf) {
             // Earlier pieces may still be copying out of the staging buffers.
             stream.synchronize().map_err(UploadError::Driver)?;
             return Err(UploadError::NotFp16);
         }
-        let at = i * STAGING_ELEMS;
         stream
-            .memcpy_htod(&*buf, &mut dst.slice_mut(at..at + src.len()))
+            .memcpy_htod(&*buf, &mut dst.slice_mut(at..at + len))
             .map_err(UploadError::Driver)?;
         st.copied[slot]
             .record(stream)
             .map_err(UploadError::Driver)?;
     }
     Ok(dst)
+}
+
+/// `dst[i]` = little-endian u16 from bytes `2i, 2i + 1` of `src`, in parallel.
+fn bytes_to_u16(src: &[u8], dst: &mut [u16]) {
+    crate::parallel::par_rows(dst, src.len(), |first, out| {
+        let src = &src[2 * first..2 * (first + out.len())];
+        for (d, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*c);
+        }
+    });
+}
+
+/// Upload a GGUF matrix: its raw blocks when a kernel can read them, else
+/// decoded and converted to fp16.
+fn upload_q(
+    stream: &Arc<CudaStream>,
+    staging: Option<&mut Staging>,
+    m: &QMatrix,
+) -> Result<DevWeight, UploadError> {
+    if let Some(fmt) = device_format(m) {
+        let n = m.data.len() / 2;
+        let buf = match staging {
+            Some(st) => upload_staged(stream, st, n, |first, dst| {
+                bytes_to_u16(&m.data[2 * first..2 * (first + dst.len())], dst);
+                true
+            })?,
+            None => {
+                let mut h = vec![0u16; n];
+                bytes_to_u16(m.data, &mut h);
+                stream.clone_htod(&h).map_err(UploadError::Driver)?
+            }
+        };
+        return Ok(DevWeight::Quant { buf, fmt });
+    }
+    let w = crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols)
+        .map_err(|_| UploadError::NotFp16)?;
+    upload_f16(stream, staging, &w).map(DevWeight::F16)
 }
 
 /// Convert `src` to fp16 in `dst`, in parallel. Returns `false` if a finite
@@ -590,6 +1076,12 @@ fn init_device() -> Result<CudaGpu, String> {
     let gate_up = load("swiglu_gate_up_f16w")?;
     let matmul = load("matmul_f16w")?;
     let silu_mul = load("silu_mul")?;
+    let add = load("add_inplace")?;
+    let rms_norm = load("rms_norm_rows")?;
+    let qkernels = QFMT_NAMES
+        .iter()
+        .map(|n| Ok([load(&format!("matvec_{n}"))?, load(&format!("matmul_{n}"))?]))
+        .collect::<Result<Vec<_>, String>>()?;
 
     let budget = env_usize("SSD_LLM_CUDA_VRAM_MB")
         .map(|mb| mb << 20)
@@ -612,6 +1104,9 @@ fn init_device() -> Result<CudaGpu, String> {
             gate_up,
             matmul,
             silu_mul,
+            add,
+            rms_norm,
+            qkernels,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),
             staging,
@@ -697,6 +1192,43 @@ fn compile_cubin(src: &str, arch: &str) -> Result<Vec<u8>, String> {
     out
 }
 
+/// `rows` × `cols` of random `dtype` blocks for testing kernels: arbitrary
+/// quant bits, with every fp16 scale a small finite number so the weights
+/// decode to sane values. Only formats with GPU kernels are supported.
+pub(crate) fn random_quant_matrix(dtype: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    let (block, scales): (usize, &[usize]) = match dtype {
+        GgmlType::Q4_0 => (18, &[0]),
+        GgmlType::Q8_0 => (34, &[0]),
+        GgmlType::Q4K => (144, &[0, 2]),
+        GgmlType::Q5K => (176, &[0, 2]),
+        GgmlType::Q6K => (210, &[208]),
+        other => panic!("no test blocks for {other:?}"),
+    };
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let n = crate::model::dequant::row_bytes(dtype, cols) * rows;
+    let mut bytes: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+    for b in bytes.chunks_exact_mut(block) {
+        for &at in scales {
+            let v = 0.002 + (next() % 1000) as f32 * 1e-5;
+            b[at..at + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// CPU reference for a GGUF matrix: decode it, then a plain f32 matmul.
+#[cfg(test)]
+fn qmatmul_cpu(m: &QMatrix, xs: &[f32], n_tok: usize) -> Vec<f32> {
+    let w = crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols).unwrap();
+    crate::metal::compute::matmul_f32_cpu(&w, xs, n_tok, m.rows, m.cols)
+}
+
 /// Run a matvec and a SwiGLU block on random data and compare with the CPU,
 /// so a broken kernel or driver disables the backend instead of producing
 /// garbage tokens.
@@ -735,6 +1267,43 @@ fn self_test(gpu: &CudaGpu) -> Result<(), String> {
         .ok_or("self-test: FFN did not run on the GPU")?;
     if !close(&got, &want) {
         return Err("self-test: GPU FFN does not match the CPU".into());
+    }
+
+    // Every quantized format, one token and a batch.
+    let (rows, cols) = (64usize, 512usize);
+    let x: Vec<f32> = (0..3 * cols).map(|_| rnd()).collect();
+    for (i, dtype) in [
+        GgmlType::Q4_0,
+        GgmlType::Q8_0,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = random_quant_matrix(dtype, rows, cols, i as u64 + 1);
+        let m = QMatrix {
+            data: &data,
+            dtype,
+            rows,
+            cols,
+        };
+        let w = crate::model::dequant::dequantize(&data, dtype, rows * cols)
+            .map_err(|e| format!("self-test: {e}"))?;
+        for n_tok in [1, 3] {
+            let want =
+                crate::metal::compute::matmul_f32_cpu(&w, &x[..n_tok * cols], n_tok, rows, cols);
+            let got = gpu
+                .project_q(&[m], &x[..n_tok * cols], n_tok)
+                .and_then(|mut v| v.pop())
+                .ok_or_else(|| format!("self-test: {dtype:?} matmul did not run on the GPU"))?;
+            if !close(&got, &want) {
+                return Err(format!(
+                    "self-test: GPU {dtype:?} matmul does not match the CPU"
+                ));
+            }
+        }
     }
 
     // Drop the test tensors from VRAM.
@@ -916,6 +1485,209 @@ mod tests {
             assert!(
                 (g - w).abs() <= 1e-5 * scale,
                 "mismatch at {i}: gpu={g} cpu={w}"
+            );
+        }
+    }
+
+    const QUANT_TYPES: [GgmlType; 5] = [
+        GgmlType::Q4_0,
+        GgmlType::Q8_0,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ];
+
+    /// GPU vs decode-then-multiply on the CPU; only the summation order
+    /// differs, so compare relative to the output scale.
+    fn assert_close_scaled(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() <= 2e-5 * scale,
+                "{what}: mismatch at {i}: gpu={g} cpu={w} (scale {scale})"
+            );
+        }
+    }
+
+    /// Every format, for one token (matvec kernel), fewer tokens than a
+    /// tile, and more than one tile with a partial last one.
+    #[test]
+    fn test_cuda_quantized_matmul_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols) = (300, 1024);
+        for (i, dtype) in QUANT_TYPES.into_iter().enumerate() {
+            let data = random_quant_matrix(dtype, rows, cols, 40 + i as u64);
+            let m = QMatrix {
+                data: &data,
+                dtype,
+                rows,
+                cols,
+            };
+            for n_tok in [1, 5, 13] {
+                let xs = data_n(n_tok * cols, 7 + n_tok as u32);
+                let got = g.project_q(&[m], &xs, n_tok).expect("ran on GPU");
+                assert_close_scaled(
+                    &got[0],
+                    &qmatmul_cpu(&m, &xs, n_tok),
+                    &format!("{dtype:?}, {n_tok} tokens"),
+                );
+            }
+        }
+    }
+
+    fn data_n(n: usize, seed: u32) -> Vec<f32> {
+        data(n, seed)
+    }
+
+    /// Several matrices with different row counts share one input upload.
+    #[test]
+    fn test_cuda_project_q_several_matrices() {
+        let Some(g) = gpu() else { return };
+        let cols = 512;
+        let a = random_quant_matrix(GgmlType::Q4K, 512, cols, 1);
+        let b = random_quant_matrix(GgmlType::Q6K, 128, cols, 2);
+        let ms = [
+            QMatrix {
+                data: &a,
+                dtype: GgmlType::Q4K,
+                rows: 512,
+                cols,
+            },
+            QMatrix {
+                data: &b,
+                dtype: GgmlType::Q6K,
+                rows: 128,
+                cols,
+            },
+        ];
+        let xs = data(3 * cols, 3);
+        let got = g.project_q(&ms, &xs, 3).expect("ran on GPU");
+        for (m, y) in ms.iter().zip(&got) {
+            assert_close_scaled(y, &qmatmul_cpu(m, &xs, 3), &format!("{:?}", m.dtype));
+        }
+    }
+
+    /// Rows that aren't whole 256-weight superblocks have no quantized
+    /// kernel: the matrix is decoded and kept as fp16 instead.
+    #[test]
+    fn test_cuda_quantized_without_kernel_falls_back_to_fp16() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols) = (256, 288); // Q8_0 blocks are 32 wide; 288 % 256 != 0
+        let data = random_quant_matrix(GgmlType::Q8_0, rows, cols, 5);
+        let m = QMatrix {
+            data: &data,
+            dtype: GgmlType::Q8_0,
+            rows,
+            cols,
+        };
+        assert!(device_format(&m).is_none());
+        let xs = data_n(2 * cols, 6);
+        let got = g.project_q(&[m], &xs, 2).expect("ran on GPU");
+        let w = crate::model::dequant::dequantize(&data, GgmlType::Q8_0, rows * cols).unwrap();
+        let want = crate::metal::compute::matmul_f32_cpu(&f16r(&w), &xs, 2, rows, cols);
+        assert_close_scaled(&got[0], &want, "fp16 fallback");
+    }
+
+    #[test]
+    fn test_cuda_quantized_ffn_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        let (n_embd, n_ff) = (512, 768);
+        let gd = random_quant_matrix(GgmlType::Q4K, n_ff, n_embd, 21);
+        let ud = random_quant_matrix(GgmlType::Q4K, n_ff, n_embd, 22);
+        let dd = random_quant_matrix(GgmlType::Q6K, n_embd, n_ff, 23);
+        let gate = QMatrix {
+            data: &gd,
+            dtype: GgmlType::Q4K,
+            rows: n_ff,
+            cols: n_embd,
+        };
+        let up = QMatrix {
+            data: &ud,
+            dtype: GgmlType::Q4K,
+            rows: n_ff,
+            cols: n_embd,
+        };
+        let down = QMatrix {
+            data: &dd,
+            dtype: GgmlType::Q6K,
+            rows: n_embd,
+            cols: n_ff,
+        };
+        let dec = |m: &QMatrix| {
+            crate::model::dequant::dequantize(m.data, m.dtype, m.rows * m.cols).unwrap()
+        };
+        for n_tok in [1, 4] {
+            let xs = data(n_tok * n_embd, 24);
+            let got = g.ffn_q(&gate, &up, &down, &xs, n_tok).expect("ran on GPU");
+            let want = crate::metal::compute::feed_forward_batched_f32_cpu(
+                &xs,
+                n_tok,
+                &dec(&gate),
+                &dec(&up),
+                &dec(&down),
+                n_embd,
+            );
+            assert_close_scaled(&got, &want, &format!("FFN, {n_tok} tokens"));
+        }
+    }
+
+    #[test]
+    fn test_cuda_rejects_malformed_or_mismatched_matrices() {
+        let Some(g) = gpu() else { return };
+        let data = random_quant_matrix(GgmlType::Q4K, 4, 512, 9);
+        let short = QMatrix {
+            data: &data[..data.len() - 1],
+            dtype: GgmlType::Q4K,
+            rows: 4,
+            cols: 512,
+        };
+        assert!(!short.is_well_formed());
+        assert!(!g.ensure_resident(&[short]));
+        assert!(g.project_q(&[short], &data_n(512, 1), 1).is_none());
+        let ok = QMatrix {
+            data: &data,
+            dtype: GgmlType::Q4K,
+            rows: 4,
+            cols: 512,
+        };
+        assert!(
+            g.project_q(&[ok], &data_n(100, 1), 1).is_none(),
+            "input too short"
+        );
+        assert!(g.ensure_resident(&[ok]));
+    }
+
+    /// Throughput of the quantized matvec on a Mistral-sized FFN matrix.
+    /// `cargo test --release --features cuda bench_quant -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_quant_matvec() {
+        let Some(g) = gpu() else { return };
+        for (dtype, rows, cols) in [
+            (GgmlType::Q4K, 14336, 4096),
+            (GgmlType::Q6K, 14336, 4096),
+            (GgmlType::Q4K, 64, 4096),
+        ] {
+            let data = random_quant_matrix(dtype, rows, cols, 1);
+            let m = QMatrix {
+                data: &data,
+                dtype,
+                rows,
+                cols,
+            };
+            let x = data_n(cols, 2);
+            g.project_q(&[m], &x, 1).unwrap();
+            let n = 50;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                g.project_q(&[m], &x, 1).unwrap();
+            }
+            let per = t.elapsed().as_secs_f64() / n as f64;
+            eprintln!(
+                "{dtype:?} {rows}x{cols}: {:.3} ms/call, {:.0} GB/s",
+                per * 1e3,
+                data.len() as f64 / per / 1e9
             );
         }
     }

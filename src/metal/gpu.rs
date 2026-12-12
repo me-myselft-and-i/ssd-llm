@@ -10,9 +10,10 @@ use metal::{
 };
 
 use crate::model::gguf::GgmlType;
+#[cfg(not(target_os = "macos"))]
+use tracing::debug;
 #[cfg(target_os = "macos")]
-use tracing::info;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// GGUF tensor types with a Metal matvec kernel, and the kernel names.
 /// The kernels (`shaders/quant.metal`) mirror the decoders in `model::dequant`.
@@ -132,7 +133,7 @@ impl MetalGpu {
 
         #[cfg(not(target_os = "macos"))]
         {
-            warn!("Metal GPU not available on this platform");
+            debug!("Metal GPU not available on this platform");
             None
         }
     }
