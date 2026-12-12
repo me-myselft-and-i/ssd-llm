@@ -18,6 +18,7 @@
 ### Added
 
 - **Qwen3-Next architecture (Qwen3-Coder-Next)** for `run` and `chat` (`src/inference/qwen3next.rs`). This is a hybrid model: three of every four layers use Gated DeltaNet (linear attention with a recurrent state and a short causal convolution), and every fourth layer uses gated full attention. Every layer has a mixture of 512 experts with a shared expert. The prompt is processed in batches: each weight row is decoded once for all prompt tokens, and expert weights once per expert for the tokens routed to it. Both the legacy fused `ssm_in` layout and the split `attn_qkv`/`attn_gate` layout load. Chat keeps the recurrent state and KV cache between turns. Qwen3-Coder-Next Q4_K_M (48 GB, 4 files) on a 16-core laptop with 96 GB RAM: prefill at about 12 tok/s for a 170-token prompt, and decode at 6–8 tok/s.
+- **`serve` runs Qwen3-Next models.** `/api/generate`, `/api/chat` and `/v1/chat/completions` (streaming or not) use the Qwen3-Next forward pass and tokenizer instead of the Llama path, which produced garbage for this model. Prompts are wrapped in ChatML (`/api/generate` honours `system` and `raw`), `/api/chat` sends the whole conversation, and `stop` strings end the reply without returning them. The embedding endpoints answer 501 for these models.
 - **Split GGUF files** (`src/model/split_gguf.rs`): `*-00001-of-0000N.gguf` models are opened as one model, with tensors looked up across all parts.
 - **GPT-2 byte-level BPE tokenizer** with the Qwen2 pre-tokenizer (`src/inference/bpe_gpt2.rs`), a port of llama.cpp's `qwen2` split rules, plus special tokens and streaming UTF-8 decoding.
 - **AVX2 dot products for Q4_K and Q6_K rows** (`src/model/qdot.rs`), selected at runtime when the CPU has AVX2 and FMA. They are 3× (Q4_K) and 6.5× (Q6_K) faster than decoding the row and then taking the dot product, and are tested against the dequantizer on the llama.cpp fixtures.
@@ -35,6 +36,8 @@
 
 ### Fixed
 
+- **`serve` cut prompts off at the first escaped quote.** Request strings and chat messages are now read with a JSON parser, so `\"`, `\n` and other escapes arrive decoded. Before, a prompt containing `print(\"hi\")` ended at `print(`, and `\n` reached the model as a backslash and an `n`.
+- "Metal GPU not available on this platform" was logged as a warning on every Windows and Linux run. It is now a debug message; the startup banner already says which GPU backend is used.
 - **Wrong RoPE base for Mistral v0.2 and other models.** The Llama path always used a RoPE frequency base of 10000. It now reads `{arch}.rope.freq_base` from the GGUF (1,000,000 for Mistral v0.2), which matters once the context is longer than a few hundred tokens.
 - **`serve` dropped requests from PowerShell and other .NET clients on Windows.** Accepted connections inherited the listener's non-blocking mode on Windows, so when a request's body arrived in a separate packet the read failed with WouldBlock and the connection was closed. Connections are now blocking, with a 30 s read timeout so a silent client can't stall the server.
 - **Line breaks were printed as `<0x0A>`** with Llama, Mistral and other SentencePiece models. Byte-fallback tokens are now decoded to their bytes, and characters split across several of them are reassembled.

@@ -67,7 +67,7 @@ impl Default for InferenceConfig {
 }
 
 /// Build the appropriate sampler from inference configuration
-fn build_sampler(config: &InferenceConfig) -> Sampler {
+pub(crate) fn build_sampler(config: &InferenceConfig) -> Sampler {
     let sampler = match config.mirostat {
         1 => Sampler::with_mirostat(
             config.temperature,

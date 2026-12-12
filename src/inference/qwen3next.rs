@@ -200,7 +200,9 @@ pub struct Qwen3Next<'a> {
 }
 
 /// Per-sequence state: the KV cache of attention layers and the conv and
-/// recurrent states of DeltaNet layers.
+/// recurrent states of DeltaNet layers. The default is an empty placeholder,
+/// not a usable state: use [`Qwen3Next::new_state`].
+#[derive(Default)]
 pub struct State {
     pub pos: usize,
     layers: Vec<LayerState>,
@@ -1208,6 +1210,36 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Feed `tokens` and get a [`Generation`] that yields the reply one
+    /// token at a time. It owns `state`; [`Generation::finish`] gives it back.
+    pub fn start<'s>(
+        &'s self,
+        mut state: State,
+        tokens: &[u32],
+        max_tokens: usize,
+        sampler: &'s Sampler,
+    ) -> Result<Generation<'s, 'a>> {
+        ensure!(!tokens.is_empty(), "nothing to process");
+        let t0 = Instant::now();
+        let logits = self.model.prefill(&mut state, tokens)?;
+        Ok(Generation {
+            session: self,
+            state,
+            sampler,
+            logits,
+            history: tokens.to_vec(),
+            generated: Vec::new(),
+            unfed: None,
+            text: Utf8Stream::default(),
+            stops: StopSequences::default(),
+            max_tokens,
+            done: false,
+            prompt_tokens: tokens.len(),
+            prefill_secs: t0.elapsed().as_secs_f64(),
+            decode_start: Instant::now(),
+        })
+    }
+
     /// Feed `tokens` and generate until a stop token or `max_tokens`,
     /// streaming the text to `out`. Returns the generated token ids (without
     /// the stop token, which is not fed back).
@@ -1219,46 +1251,18 @@ impl<'a> Session<'a> {
         sampler: &Sampler,
         out: &mut dyn Write,
     ) -> Result<(Vec<u32>, GenStats)> {
-        ensure!(!tokens.is_empty(), "nothing to process");
-        let t0 = Instant::now();
-        let mut logits = self.model.prefill(state, tokens)?;
-        let prefill_secs = t0.elapsed().as_secs_f64();
-
-        let t1 = Instant::now();
-        let mut history = tokens.to_vec();
-        let mut generated = Vec::new();
-        let mut text = Utf8Stream::default();
-        while generated.len() < max_tokens {
-            sampler.apply_penalties(&mut logits, &history);
-            let next = sampler.sample(&logits);
-            if self.stop.contains(&next) {
-                break;
+        let mut gen = self.start(std::mem::take(state), tokens, max_tokens, sampler)?;
+        let result = (|| -> Result<()> {
+            while let Some(text) = gen.next_token()? {
+                write!(out, "{text}")?;
+                out.flush()?;
             }
-            generated.push(next);
-            history.push(next);
-            write!(out, "{}", text.push(&self.tokenizer.token_bytes(next)))?;
-            out.flush()?;
-            if generated.len() == max_tokens {
-                break;
-            }
-            logits = self
-                .model
-                .forward(state, next, true)?
-                .expect("logits requested");
-        }
-        // A generated token that was not fed back (the last one at the
-        // limit) still has to enter the state for a following turn.
-        if generated.len() == max_tokens {
-            if let Some(&last) = generated.last() {
-                self.model.forward(state, last, false)?;
-            }
-        }
-        let stats = GenStats {
-            prompt_tokens: tokens.len(),
-            prefill_secs,
-            generated: generated.len(),
-            decode_secs: t1.elapsed().as_secs_f64(),
-        };
+            Ok(())
+        })();
+        let stats = gen.stats();
+        let (new_state, generated) = gen.finish()?;
+        *state = new_state;
+        result?;
         Ok((generated, stats))
     }
 
@@ -1268,6 +1272,163 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+}
+
+/// A reply being generated; see [`Session::start`].
+pub struct Generation<'s, 'a> {
+    session: &'s Session<'a>,
+    state: State,
+    sampler: &'s Sampler,
+    /// Logits for the next token.
+    logits: Vec<f32>,
+    /// Prompt and generated tokens, for the repetition penalties.
+    history: Vec<u32>,
+    generated: Vec<u32>,
+    /// The last generated token, when it has not been fed to the model yet.
+    unfed: Option<u32>,
+    text: Utf8Stream,
+    stops: StopSequences,
+    max_tokens: usize,
+    done: bool,
+    prompt_tokens: usize,
+    prefill_secs: f64,
+    decode_start: Instant,
+}
+
+impl Generation<'_, '_> {
+    /// End the reply at the first of these strings, which is not returned.
+    pub fn stop_at(mut self, stops: &[String]) -> Self {
+        self.stops = StopSequences::new(stops);
+        self
+    }
+
+    /// The next piece of text, or `None` when the reply is complete. A piece
+    /// can be empty while a character or a possible stop string is incomplete.
+    pub fn next_token(&mut self) -> Result<Option<String>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.generated.len() == self.max_tokens {
+            return Ok(self.end());
+        }
+        if let Some(last) = self.unfed.take() {
+            self.logits = self
+                .session
+                .model
+                .forward(&mut self.state, last, true)?
+                .expect("logits requested");
+        }
+        self.sampler
+            .apply_penalties(&mut self.logits, &self.history);
+        let next = self.sampler.sample(&self.logits);
+        if self.session.stop.contains(&next) {
+            return Ok(self.end());
+        }
+        self.generated.push(next);
+        self.history.push(next);
+        self.unfed = Some(next);
+        let piece = self.text.push(&self.session.tokenizer.token_bytes(next));
+        match self.stops.push(&piece) {
+            StopPush::Continue(text) => Ok(Some(text)),
+            StopPush::Stopped(text) => {
+                self.done = true;
+                Ok(Some(text))
+            }
+        }
+    }
+
+    /// Mark the reply complete; returns any text held back for stop strings.
+    fn end(&mut self) -> Option<String> {
+        self.done = true;
+        let rest = self.stops.flush();
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    pub fn stats(&self) -> GenStats {
+        GenStats {
+            prompt_tokens: self.prompt_tokens,
+            prefill_secs: self.prefill_secs,
+            generated: self.generated.len(),
+            decode_secs: self.decode_start.elapsed().as_secs_f64(),
+        }
+    }
+
+    /// Feed the last generated token, so the state holds the whole reply for
+    /// a following turn, and return the state and the generated token ids.
+    pub fn finish(mut self) -> Result<(State, Vec<u32>)> {
+        if let Some(last) = self.unfed.take() {
+            self.session.model.forward(&mut self.state, last, false)?;
+        }
+        Ok((self.state, self.generated))
+    }
+}
+
+/// Holds back generated text that could be the start of a stop string.
+#[derive(Default)]
+struct StopSequences {
+    stops: Vec<String>,
+    held: String,
+}
+
+enum StopPush {
+    Continue(String),
+    /// A stop string was found; the text before it.
+    Stopped(String),
+}
+
+impl StopSequences {
+    fn new(stops: &[String]) -> Self {
+        Self {
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            held: String::new(),
+        }
+    }
+
+    fn push(&mut self, piece: &str) -> StopPush {
+        self.held.push_str(piece);
+        if let Some(at) = self
+            .stops
+            .iter()
+            .filter_map(|s| self.held.find(s.as_str()))
+            .min()
+        {
+            let text = self.held[..at].to_string();
+            self.held.clear();
+            return StopPush::Stopped(text);
+        }
+        // Keep the longest tail that is a prefix of some stop string.
+        let keep = self
+            .stops
+            .iter()
+            .flat_map(|s| {
+                (1..s.len())
+                    .filter(|&n| s.is_char_boundary(n) && self.held.ends_with(&s[..n]))
+                    .max()
+            })
+            .max()
+            .unwrap_or(0);
+        let emit = self.held.len() - keep;
+        let text = self.held[..emit].to_string();
+        self.held.drain(..emit);
+        StopPush::Continue(text)
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The ChatML prompt for one user message, ready for the assistant's reply.
+/// A prompt that already contains `<|im_start|>` is used as it is.
+pub fn chat_prompt(system: Option<&str>, prompt: &str) -> String {
+    if prompt.contains("<|im_start|>") {
+        return prompt.to_string();
+    }
+    let system = system.map(|s| chatml_turn("system", s)).unwrap_or_default();
+    format!(
+        "{system}{}<|im_start|>assistant\n",
+        chatml_turn("user", prompt)
+    )
 }
 
 fn chatml_turn(role: &str, text: &str) -> String {
@@ -1316,12 +1477,7 @@ pub fn run_prompt(
 ) -> Result<()> {
     let files = open(path)?;
     let session = Session::new(&files)?;
-    let text = if prompt.contains("<|im_start|>") {
-        prompt.to_string()
-    } else {
-        format!("{}<|im_start|>assistant\n", chatml_turn("user", prompt))
-    };
-    let tokens = session.tokenizer.encode(&text);
+    let tokens = session.tokenizer.encode(&chat_prompt(None, prompt));
     println!("\nPrompt: {prompt}\n---");
     let mut state = session.model.new_state();
     let mut stdout = std::io::stdout();
@@ -1381,6 +1537,64 @@ pub fn run_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed `pieces` through a stop filter; returns the text it let out and
+    /// whether it stopped.
+    fn run_stops(stops: &[&str], pieces: &[&str]) -> (String, bool) {
+        let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+        let mut f = StopSequences::new(&stops);
+        let mut out = String::new();
+        for p in pieces {
+            match f.push(p) {
+                StopPush::Continue(t) => out.push_str(&t),
+                StopPush::Stopped(t) => {
+                    out.push_str(&t);
+                    return (out, true);
+                }
+            }
+        }
+        out.push_str(&f.flush());
+        (out, false)
+    }
+
+    #[test]
+    fn test_stop_sequences_end_the_text_before_the_stop_string() {
+        assert_eq!(
+            run_stops(&["END"], &["ab", "cE", "N", "Dzz"]),
+            ("abc".into(), true)
+        );
+        assert_eq!(run_stops(&["\n\n"], &["x\n", "\ny"]), ("x".into(), true));
+        // The earliest of several stop strings wins.
+        assert_eq!(run_stops(&["cd", "b"], &["abcd"]), ("a".into(), true));
+    }
+
+    #[test]
+    fn test_stop_sequences_release_held_text_that_was_no_stop() {
+        let stops: Vec<String> = vec!["END".into()];
+        let mut f = StopSequences::new(&stops);
+        // "EN" might start "END", so it is held back...
+        assert!(matches!(f.push("abEN"), StopPush::Continue(t) if t == "ab"));
+        // ...and let out once it can't.
+        assert!(matches!(f.push("x"), StopPush::Continue(t) if t == "ENx"));
+        assert_eq!(run_stops(&["END"], &["E", "N"]), ("EN".into(), false));
+        assert_eq!(run_stops(&[], &["a", "b"]), ("ab".into(), false));
+        assert_eq!(run_stops(&[""], &["a"]), ("a".into(), false));
+        assert_eq!(run_stops(&["é!"], &["aé", "b"]), ("aéb".into(), false));
+    }
+
+    #[test]
+    fn test_chat_prompt_wraps_in_chatml() {
+        assert_eq!(
+            chat_prompt(None, "hi"),
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            chat_prompt(Some("be brief"), "hi"),
+            "<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let raw = "<|im_start|>user\nx<|im_end|>\n";
+        assert_eq!(chat_prompt(Some("ignored"), raw), raw);
+    }
     use std::collections::HashMap;
 
     fn f32_mat(v: &[f32], rows: usize, cols: usize) -> (Vec<u8>, usize, usize) {
