@@ -163,7 +163,7 @@ The same commands run the `qwen4exp` architecture, a preview of the next Qwen de
 
 - four parallel copies of the hidden state ("hyper-connections"), blended by learned gates before each block and updated with per-copy weights after it;
 - an n-gram embedding table on one layer: the last 2–3 tokens are hashed into rows of a large table, which is the whole second GGUF file (28.8 GB for the IQ1_M release). Only 16 short rows are read per token, so the file can stay on the SSD;
-- sparse attention on the full-attention layers, which picks the 2048 most relevant past tokens. **Not implemented yet:** up to 2048 tokens of context it gives the same result as ordinary attention, so ssd-llm runs these models up to 2048 tokens and stops with an error beyond that.
+- sparse attention ("QSA") on the full-attention layers: beyond 2048 tokens of context, each token attends to 2048 earlier tokens picked by a small indexer (the best blocks of 4 consecutive tokens), plus the last few tokens of its own block. Up to 2048 tokens it is ordinary attention. The KV cache still keeps every token, so memory grows with the context as usual.
 
 The model is still experimental: its multi-token prediction head and image input are not used.
 

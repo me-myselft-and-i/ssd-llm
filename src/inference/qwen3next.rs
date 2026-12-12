@@ -16,7 +16,9 @@
 //! `src/models/qwen3next.cpp` and Hugging Face's `modeling_qwen3_next.py`.
 
 use crate::inference::bpe_gpt2::{ByteBpeTokenizer, Utf8Stream};
-use crate::inference::qwen4exp::{HyperMix, NgramHash, Ple, PleState, Streams};
+use crate::inference::qwen4exp::{
+    HyperMix, IndexState, Indexer, IndexerShape, NgramHash, Ple, PleState, Rope, Streams,
+};
 use crate::inference::sampler::Sampler;
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::{dequantize, dequantize_into, row_bytes};
@@ -81,10 +83,9 @@ pub struct Config {
     pub v_tiled: bool,
     /// The DeltaNet output gate is a sigmoid instead of SiLU.
     pub sigmoid_out_gate: bool,
-    /// Longest context the dense attention computes exactly. qwen4exp's
-    /// attention attends to a selection of 2048 tokens beyond that, which
-    /// is not implemented.
-    pub max_context: Option<usize>,
+    /// QSA's token indexer on the full-attention layers (qwen4exp): beyond
+    /// `top_k` tokens of context, each token attends to a selection.
+    pub indexer: Option<IndexerShape>,
 }
 
 impl Config {
@@ -158,6 +159,28 @@ impl Config {
             _ => None,
         };
         let ssm_v_heads = u("ssm.time_step_rank")?;
+        // QSA: every full-attention layer pools its indexer keys in blocks
+        // of the same size, listed per layer in `compress_ratios`.
+        let indexer = match get("attention.indexer.head_count") {
+            Some(_) if qwen4exp => {
+                let blocks: Vec<u64> = u64s("attention.compress_ratios")?
+                    .into_iter()
+                    .filter(|&r| r != 0)
+                    .collect();
+                let block = blocks.first().copied().unwrap_or(0) as usize;
+                ensure!(
+                    blocks.iter().all(|&b| b as usize == block),
+                    "{arch}.attention.compress_ratios mixes block sizes; QSA needs one"
+                );
+                Some(IndexerShape {
+                    n_head: u("attention.indexer.head_count")?,
+                    head_dim: u("attention.indexer.key_length")?,
+                    top_k: u("attention.indexer.top_k")?,
+                    block,
+                })
+            }
+            _ => None,
+        };
         // A dense model has no expert keys, a mixture of experts no dense
         // feed-forward width.
         let moe = get("expert_count").is_some();
@@ -200,11 +223,7 @@ impl Config {
             ple,
             v_tiled,
             sigmoid_out_gate: qwen4exp,
-            max_context: if qwen4exp {
-                Some(u("attention.indexer.top_k")?)
-            } else {
-                None
-            },
+            indexer,
         };
         ensure!(
             cfg.n_head_kv > 0
@@ -221,6 +240,13 @@ impl Config {
                     cfg.n_ff > 0
                 })
                 && cfg.full_attn_interval > 0
+                && cfg.indexer.is_none_or(|ix| {
+                    ix.n_head > 0
+                        && ix.block > 1
+                        && ix.top_k >= ix.block
+                        && ix.top_k.is_multiple_of(ix.block)
+                        && cfg.rope_dims <= ix.head_dim
+                })
                 && cfg.hyper.is_none_or(|(count, rank)| count > 1 && rank > 0)
                 && cfg.ple.as_ref().is_none_or(|(layer, _, kernel)| {
                     *layer < cfg.n_layer && cfg.is_recurrent(*layer) && *kernel >= 1
@@ -346,6 +372,8 @@ struct Attention<'a> {
     wo: QMat<'a>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
+    /// QSA's token indexer, when the model has sparse attention.
+    indexer: Option<Indexer<'a>>,
 }
 
 enum Mixer<'a> {
@@ -442,8 +470,15 @@ pub struct State {
 
 #[derive(Clone)]
 enum LayerState {
-    Attention { k: Vec<f32>, v: Vec<f32> },
-    DeltaNet { conv: Vec<f32>, s: Vec<f32> },
+    Attention {
+        k: Vec<f32>,
+        v: Vec<f32>,
+        idx: IndexState,
+    },
+    DeltaNet {
+        conv: Vec<f32>,
+        s: Vec<f32>,
+    },
 }
 
 impl State {
@@ -452,7 +487,7 @@ impl State {
             .layers
             .iter()
             .map(|l| match l {
-                LayerState::Attention { k, v } => k.len() + v.len(),
+                LayerState::Attention { k, v, idx } => k.len() + v.len() + idx.len(),
                 LayerState::DeltaNet { conv, s } => conv.len() + s.len(),
             })
             .sum();
@@ -676,6 +711,15 @@ impl<'a> Qwen3Next<'a> {
                     wo: mat(&n("attn_output.weight"), q_dim, e)?,
                     q_norm: vec(&n("attn_q_norm.weight"), c.head_dim)?,
                     k_norm: vec(&n("attn_k_norm.weight"), c.head_dim)?,
+                    indexer: match c.indexer {
+                        Some(ix) => Some(Indexer {
+                            q_proj: mat(&n("indexer.q_proj.weight"), e, ix.n_head * ix.head_dim)?,
+                            k_proj: mat(&n("indexer.k_proj.weight"), e, ix.head_dim)?,
+                            q_norm: vec(&n("indexer.q_norm.weight"), ix.head_dim)?,
+                            k_norm: vec(&n("indexer.k_norm.weight"), ix.head_dim)?,
+                        }),
+                        None => None,
+                    },
                 })
             };
             layers.push(Layer {
@@ -783,6 +827,7 @@ impl<'a> Qwen3Next<'a> {
                     LayerState::Attention {
                         k: Vec::new(),
                         v: Vec::new(),
+                        idx: IndexState::default(),
                     }
                 }
             })
@@ -873,18 +918,6 @@ impl<'a> Qwen3Next<'a> {
         }
     }
 
-    fn check_context(&self, state: &State, n: usize) -> Result<()> {
-        if let Some(max) = self.cfg.max_context {
-            ensure!(
-                state.pos + n <= max,
-                "the context would reach {} tokens, but this model runs at most {max}: \
-                 its sparse attention beyond that is not implemented yet",
-                state.pos + n
-            );
-        }
-        Ok(())
-    }
-
     /// Run one token through the model, updating `state`. Returns the
     /// next-token logits when `want_logits` (skipping the 150k-row output
     /// projection for prompt tokens whose logits are not needed).
@@ -894,7 +927,6 @@ impl<'a> Qwen3Next<'a> {
         token: u32,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
-        self.check_context(state, 1)?;
         let mut x = self.embed(&[token])?;
         let pos = state.pos;
 
@@ -902,8 +934,8 @@ impl<'a> Qwen3Next<'a> {
             self.apply_ple(il, &mut x, &[token], &mut state.ple)?;
             let (h, inject) = self.block_input(&layer.attn_norm, &x, 1)?;
             let mixed = match (&layer.mixer, ls) {
-                (Mixer::Attention(a), LayerState::Attention { k, v }) => {
-                    self.attention(a, &h, k, v, pos)?
+                (Mixer::Attention(a), LayerState::Attention { k, v, idx }) => {
+                    self.attention_batch(a, &h, 1, k, v, idx, pos)?
                 }
                 (Mixer::DeltaNet(d), LayerState::DeltaNet { conv, s }) => {
                     self.delta_net(d, &h, conv, s)?
@@ -925,70 +957,6 @@ impl<'a> Qwen3Next<'a> {
             return Ok(None);
         }
         Ok(Some(self.logits(&x)?))
-    }
-
-    fn attention(
-        &self,
-        a: &Attention,
-        h: &[f32],
-        k_cache: &mut Vec<f32>,
-        v_cache: &mut Vec<f32>,
-        pos: usize,
-    ) -> Result<Vec<f32>> {
-        let c = &self.cfg;
-        let hd = c.head_dim;
-        let [qg, mut k, v] = take3(project(&[a.wq, a.wk, a.wv], h, 1)?);
-
-        // Split the interleaved [q, gate] per head.
-        let mut q = vec![0.0; c.n_head * hd];
-        let mut gate = vec![0.0; c.n_head * hd];
-        for i in 0..c.n_head {
-            q[i * hd..][..hd].copy_from_slice(&qg[2 * i * hd..][..hd]);
-            gate[i * hd..][..hd].copy_from_slice(&qg[(2 * i + 1) * hd..][..hd]);
-        }
-        for head in q.chunks_exact_mut(hd) {
-            rms_norm(head, &a.q_norm, c.eps);
-            rope_neox(head, c.rope_dims, pos, c.rope_theta);
-        }
-        for head in k.chunks_exact_mut(hd) {
-            rms_norm(head, &a.k_norm, c.eps);
-            rope_neox(head, c.rope_dims, pos, c.rope_theta);
-        }
-        k_cache.extend_from_slice(&k);
-        v_cache.extend_from_slice(&v);
-
-        let n_pos = pos + 1;
-        let kv_dim = c.n_head_kv * hd;
-        ensure!(
-            k_cache.len() == n_pos * kv_dim,
-            "KV cache out of step with the position"
-        );
-        let group = c.n_head / c.n_head_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let mut out = vec![0.0; c.n_head * hd];
-        let (k_cache, v_cache) = (&*k_cache, &*v_cache);
-        par_rows_by(&mut out, hd, c.n_head * n_pos * hd * 2, |first, o| {
-            let mut scores = vec![0.0f32; n_pos];
-            for (i, o) in o.chunks_exact_mut(hd).enumerate() {
-                let head = first + i;
-                let kv = (head / group) * hd;
-                let q = &q[head * hd..][..hd];
-                for (t, s) in scores.iter_mut().enumerate() {
-                    *s = dot(q, &k_cache[t * kv_dim + kv..][..hd]) * scale;
-                }
-                softmax(&mut scores);
-                o.fill(0.0);
-                for (t, &p) in scores.iter().enumerate() {
-                    for (o, &v) in o.iter_mut().zip(&v_cache[t * kv_dim + kv..][..hd]) {
-                        *o += p * v;
-                    }
-                }
-            }
-        });
-        for (o, g) in out.iter_mut().zip(&gate) {
-            *o *= sigmoid(*g);
-        }
-        Ok(project(&[a.wo], &out, 1)?.remove(0))
     }
 
     fn delta_net(
@@ -1161,7 +1129,6 @@ impl<'a> Qwen3Next<'a> {
     }
 
     fn forward_batch(&self, state: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.check_context(state, tokens.len())?;
         let n = tokens.len();
         let mut x = self.embed(tokens)?;
         let width = x.len() / n;
@@ -1171,8 +1138,8 @@ impl<'a> Qwen3Next<'a> {
             self.apply_ple(il, &mut x, tokens, &mut state.ple)?;
             let (h, inject) = self.block_input(&layer.attn_norm, &x, n)?;
             let mixed = match (&layer.mixer, ls) {
-                (Mixer::Attention(a), LayerState::Attention { k, v }) => {
-                    self.attention_batch(a, &h, n, k, v, pos)?
+                (Mixer::Attention(a), LayerState::Attention { k, v, idx }) => {
+                    self.attention_batch(a, &h, n, k, v, idx, pos)?
                 }
                 (Mixer::DeltaNet(d), LayerState::DeltaNet { conv, s }) => {
                     self.delta_net_batch(d, &h, n, conv, s)?
@@ -1193,6 +1160,10 @@ impl<'a> Qwen3Next<'a> {
         self.logits(&x[(n - 1) * width..])
     }
 
+    /// Gated attention for `n` tokens at positions `pos..` (inputs `h`,
+    /// n × n_embd), appending their keys and values to the cache. Each token
+    /// attends to every earlier position, or with QSA to its selection.
+    #[allow(clippy::too_many_arguments)]
     fn attention_batch(
         &self,
         a: &Attention,
@@ -1200,6 +1171,7 @@ impl<'a> Qwen3Next<'a> {
         n: usize,
         k_cache: &mut Vec<f32>,
         v_cache: &mut Vec<f32>,
+        idx: &mut IndexState,
         pos: usize,
     ) -> Result<Vec<f32>> {
         let c = &self.cfg;
@@ -1231,6 +1203,17 @@ impl<'a> Qwen3Next<'a> {
             "KV cache out of step with the position"
         );
 
+        let selection = match (&a.indexer, c.indexer) {
+            (Some(ix), Some(shape)) => {
+                let rope = Rope {
+                    dims: c.rope_dims,
+                    theta: c.rope_theta,
+                };
+                ix.select(shape, rope, c.eps, h, n, pos, idx)?
+            }
+            _ => None,
+        };
+
         // Causal attention for every (token, head) pair in parallel.
         let group = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -1239,17 +1222,25 @@ impl<'a> Qwen3Next<'a> {
         let work = n * c.n_head * (pos + n) * hd * 2;
         par_rows_by(&mut out, hd, work, |first, o| {
             let mut scores = Vec::new();
+            let mut positions_buf = Vec::new();
             for (i, o) in o.chunks_exact_mut(hd).enumerate() {
                 let (t, head) = ((first + i) / c.n_head, (first + i) % c.n_head);
                 let kv = (head / group) * hd;
                 let q = &q[t * q_dim + head * hd..][..hd];
+                let all = 0..pos + t + 1;
+                let positions: &mut dyn Iterator<Item = usize> = match &selection {
+                    Some(sel) => &mut sel[t].iter().copied(),
+                    None => &mut all.clone(),
+                };
                 scores.clear();
-                scores.extend(
-                    (0..pos + t + 1).map(|p| dot(q, &k_cache[p * kv_dim + kv..][..hd]) * scale),
-                );
+                positions_buf.clear();
+                for p in positions {
+                    positions_buf.push(p);
+                    scores.push(dot(q, &k_cache[p * kv_dim + kv..][..hd]) * scale);
+                }
                 softmax(&mut scores);
                 o.fill(0.0);
-                for (p, &w) in scores.iter().enumerate() {
+                for (&p, &w) in positions_buf.iter().zip(&scores) {
                     for (o, &v) in o.iter_mut().zip(&v_cache[p * kv_dim + kv..][..hd]) {
                         *o += w * v;
                     }
@@ -1695,7 +1686,7 @@ fn l2_norm(x: &mut [f32], eps: f32) {
 }
 
 /// NeoX-style RoPE on the first `dims` values: pairs (i, i + dims/2).
-fn rope_neox(x: &mut [f32], dims: usize, pos: usize, theta: f32) {
+pub(super) fn rope_neox(x: &mut [f32], dims: usize, pos: usize, theta: f32) {
     let half = dims / 2;
     for i in 0..half {
         let freq = (theta as f64).powf(-2.0 * i as f64 / dims as f64);
@@ -2291,7 +2282,7 @@ mod tests {
             ple: None,
             v_tiled: false,
             sigmoid_out_gate: false,
-            max_context: None,
+            indexer: None,
         }
     }
 
@@ -2496,6 +2487,7 @@ mod tests {
                 layers: vec![LayerState::Attention {
                     k: vec![0.0; 100],
                     v: vec![0.0; 100],
+                    idx: IndexState::default(),
                 }],
                 ple: None,
             },
@@ -2753,7 +2745,13 @@ mod tests {
             ple: Some((2, hash, 3)),
             v_tiled: true,
             sigmoid_out_gate: true,
-            max_context: Some(64),
+            // Prompts of more than 4 tokens use the indexer's selection.
+            indexer: Some(IndexerShape {
+                n_head: 2,
+                head_dim: 8,
+                top_k: 4,
+                block: 2,
+            }),
             ..tiny_config()
         }
     }
@@ -2817,6 +2815,33 @@ mod tests {
                 m.remove(&n("ssm_ba.weight"));
                 put(&mut m, seed, n("ssm_beta.weight"), &[e, nv], 0.0, 0.8);
                 put(&mut m, seed, n("ssm_alpha.weight"), &[e, nv], 0.0, 0.8);
+            } else if let Some(ix) = c.indexer {
+                let qd = ix.n_head * ix.head_dim;
+                put(&mut m, seed, n("indexer.q_proj.weight"), &[e, qd], 0.0, 1.0);
+                put(
+                    &mut m,
+                    seed,
+                    n("indexer.k_proj.weight"),
+                    &[e, ix.head_dim],
+                    0.0,
+                    1.0,
+                );
+                put(
+                    &mut m,
+                    seed,
+                    n("indexer.q_norm.weight"),
+                    &[ix.head_dim],
+                    1.0,
+                    0.4,
+                );
+                put(
+                    &mut m,
+                    seed,
+                    n("indexer.k_norm.weight"),
+                    &[ix.head_dim],
+                    1.0,
+                    0.4,
+                );
             }
         }
         let (layer, hash, kernel) = c.ple.clone().unwrap();
@@ -2894,21 +2919,42 @@ mod tests {
         assert!(s.ple.is_some() && s.bytes() > 0);
     }
 
+    /// Up to `top_k` tokens of context QSA is dense attention, to the bit;
+    /// beyond it the indexer's selection changes the result.
     #[test]
-    fn test_qwen4exp_refuses_context_beyond_dense_attention() {
-        let cfg = Config {
-            max_context: Some(4),
-            ..tiny_q4_config()
-        };
+    fn test_qwen4exp_sparse_attention_is_dense_within_its_budget() {
+        let cfg = tiny_q4_config();
         let tensors = tiny_q4_tensors(&cfg, 50);
-        let model = tiny_model_with(cfg, &tensors);
-        let mut s = model.new_state();
-        model.prefill(&mut s, &[1, 2, 3]).unwrap();
-        model.forward(&mut s, 4, true).unwrap();
-        assert!(model.forward(&mut s, 5, true).is_err());
-        assert!(model
-            .prefill(&mut model.new_state(), &[1, 2, 3, 4, 5])
-            .is_err());
+        let shape = cfg.indexer.unwrap();
+        let sparse = tiny_model_with(cfg.clone(), &tensors);
+        let dense = tiny_model_with(
+            Config {
+                indexer: None,
+                ..cfg.clone()
+            },
+            &tensors,
+        );
+        let wide = tiny_model_with(
+            Config {
+                indexer: Some(IndexerShape { top_k: 12, ..shape }),
+                ..cfg
+            },
+            &tensors,
+        );
+        let logits = |m: &Qwen3Next, toks: &[u32]| {
+            let mut s = m.new_state();
+            m.prefill(&mut s, toks).unwrap()
+        };
+        let short = [3u32, 17, 42, 8, 25];
+        assert_eq!(logits(&sparse, &short), logits(&dense, &short));
+        let long = [3u32, 17, 42, 8, 25, 1, 49, 30, 11, 7, 5, 19];
+        assert_eq!(logits(&wide, &long), logits(&dense, &long));
+        let diff: f32 = logits(&sparse, &long)
+            .iter()
+            .zip(logits(&dense, &long))
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(diff > 1e-4, "the selection made no difference");
     }
 
     #[test]

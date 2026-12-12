@@ -11,15 +11,159 @@
 //!   hashed into rows of a large table (the second GGUF file); the rows are
 //!   gated by the streams and added to them through a short dilated
 //!   convolution.
+//! - QSA sparse attention: once a token's context outgrows `top_k` tokens,
+//!   it attends only to the `top_k` tokens of the blocks a small indexer
+//!   ranks highest, plus its own incomplete block (see [`Indexer`]).
 //!
 //! Follows llama.cpp's `src/models/qwen4exp.cpp` and Hugging Face's
 //! `modular_qwen4_exp.py`. The converter folds the `1 + w` of the RMSNorm
 //! gains into the stored weights, so gains are applied as they are.
 
-use super::qwen3next::{matmul_many, rms_norm, sigmoid, silu, take2, QMat};
+use super::qwen3next::{matmul_many, rms_norm, rope_neox, sigmoid, silu, take2, QMat};
 use crate::metal::compute::dot_f32_lanes as dot;
 use crate::model::dequant::dequantize_into;
 use anyhow::{ensure, Result};
+use rayon::prelude::*;
+
+/// The shape of QSA's token indexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerShape {
+    pub n_head: usize,
+    pub head_dim: usize,
+    /// Tokens a query attends to beyond its own incomplete block.
+    pub top_k: usize,
+    /// Consecutive tokens pooled into one block (the compress ratio).
+    pub block: usize,
+}
+
+/// QSA's token indexer on one full-attention layer. Tokens are grouped
+/// into blocks of `block` in order. Each complete block gets one key: the
+/// mean of its tokens' raw indexer keys, RMS-normalized and rotated to the
+/// block's first position. A query (`n_head` heads, normalized and rotated
+/// to its own position) scores a block as Σ_heads relu(q·k) / √head_dim,
+/// and attends to the tokens of its `top_k / block` best visible blocks and
+/// to the tokens of its own incomplete block. A query with at most that
+/// many visible blocks attends to everything, as dense attention does.
+///
+/// Follows llama.cpp's `build_qsa_sel` and Hugging Face's
+/// `Qwen4ExpTextQSAIndexer`.
+pub(super) struct Indexer<'a> {
+    /// `n_embd → n_head·head_dim`.
+    pub q_proj: QMat<'a>,
+    /// `n_embd → head_dim`.
+    pub k_proj: QMat<'a>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+}
+
+/// An attention layer's indexer keys: one raw key per token, and the pooled
+/// key of each complete block, computed the first time it is needed.
+#[derive(Clone, Default)]
+pub struct IndexState {
+    raw: Vec<f32>,
+    pooled: Vec<f32>,
+}
+
+impl IndexState {
+    /// Number of floats held.
+    pub fn len(&self) -> usize {
+        self.raw.len() + self.pooled.len()
+    }
+}
+
+/// RoPE settings shared with the attention: rotated dimensions and base.
+#[derive(Clone, Copy)]
+pub(super) struct Rope {
+    pub dims: usize,
+    pub theta: f32,
+}
+
+impl Indexer<'_> {
+    /// Record the raw keys of `n` tokens at positions `pos..` (their inputs
+    /// `h`, n × n_embd) and return, for each, the positions it attends to,
+    /// in increasing order; `None` when every one of them attends to all
+    /// earlier positions.
+    pub fn select(
+        &self,
+        s: IndexerShape,
+        rope: Rope,
+        eps: f32,
+        h: &[f32],
+        n: usize,
+        pos: usize,
+        st: &mut IndexState,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let hd = s.head_dim;
+        ensure!(
+            st.raw.len() == pos * hd,
+            "indexer keys out of step with the position"
+        );
+        st.raw
+            .extend(matmul_many(&[(self.k_proj, h, n)])?.remove(0));
+
+        let max_blocks = s.top_k / s.block;
+        let visible = |t: usize| (pos + t + 1) / s.block;
+        if n == 0 || visible(n - 1) <= max_blocks {
+            return Ok(None);
+        }
+
+        // Pool the blocks completed since the last time.
+        for b in st.pooled.len() / hd..visible(n - 1) {
+            let mut k = vec![0.0f32; hd];
+            for raw in st.raw[b * s.block * hd..][..s.block * hd].chunks_exact(hd) {
+                for (k, &r) in k.iter_mut().zip(raw) {
+                    *k += r;
+                }
+            }
+            k.iter_mut().for_each(|k| *k /= s.block as f32);
+            rms_norm(&mut k, &self.k_norm, eps);
+            rope_neox(&mut k, rope.dims, b * s.block, rope.theta);
+            st.pooled.extend(k);
+        }
+
+        let mut q = matmul_many(&[(self.q_proj, h, n)])?.remove(0);
+        for (t, q) in q.chunks_exact_mut(s.n_head * hd).enumerate() {
+            for head in q.chunks_exact_mut(hd) {
+                rms_norm(head, &self.q_norm, eps);
+                rope_neox(head, rope.dims, pos + t, rope.theta);
+            }
+        }
+        let pooled = &st.pooled;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let sel = (0..n)
+            .into_par_iter()
+            .map(|t| {
+                let (p, nb) = (pos + t, visible(t));
+                if nb <= max_blocks {
+                    return (0..=p).collect();
+                }
+                let q = &q[t * s.n_head * hd..][..s.n_head * hd];
+                let scores: Vec<f32> = pooled[..nb * hd]
+                    .chunks_exact(hd)
+                    .map(|k| {
+                        q.chunks_exact(hd)
+                            .map(|qh| dot(qh, k).max(0.0))
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                let mut top: Vec<usize> = (0..nb).collect();
+                top.select_nth_unstable_by(max_blocks - 1, |&a, &b| {
+                    scores[b].total_cmp(&scores[a])
+                });
+                top.truncate(max_blocks);
+                top.sort_unstable();
+                let mut ps = Vec::with_capacity(max_blocks * s.block + s.block);
+                for b in top {
+                    ps.extend(b * s.block..(b + 1) * s.block);
+                }
+                ps.extend(nb * s.block..=p);
+                ps
+            })
+            .collect();
+        Ok(Some(sel))
+    }
+}
 
 /// One hyper-connection module: blends the streams into a block input and
 /// gives the weights for adding the block's output back to each stream.
@@ -352,6 +496,142 @@ mod tests {
                 "at {i}: {g} vs {w}"
             );
         }
+    }
+
+    /// Hugging Face's `apply_rotary_pos_emb` (rotate_half over the first
+    /// `dims` values), written out plainly.
+    fn rotate(x: &[f32], dims: usize, pos: usize, theta: f32) -> Vec<f32> {
+        let half = dims / 2;
+        let mut out = x.to_vec();
+        for i in 0..half {
+            let angle = pos as f64 * (theta as f64).powf(-2.0 * i as f64 / dims as f64);
+            let (sin, cos) = (angle.sin() as f32, angle.cos() as f32);
+            out[i] = x[i] * cos - x[i + half] * sin;
+            out[i + half] = x[i + half] * cos + x[i] * sin;
+        }
+        out
+    }
+
+    /// The tokens QSA lets token `p` attend to, computed from scratch from
+    /// the inputs `h` of tokens 0..=p as Hugging Face's indexer does.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_selection(
+        s: IndexerShape,
+        rope: Rope,
+        wq: &[f32],
+        wk: &[f32],
+        q_norm: &[f32],
+        k_norm: &[f32],
+        h: &[f32],
+        e: usize,
+        p: usize,
+    ) -> Vec<usize> {
+        let (hd, eps) = (s.head_dim, 1e-6);
+        let nb = (p + 1) / s.block;
+        let max_blocks = s.top_k / s.block;
+        if nb <= max_blocks {
+            return (0..=p).collect();
+        }
+        let raw: Vec<Vec<f32>> = (0..=p).map(|i| matvec(wk, &h[i * e..][..e])).collect();
+        let keys: Vec<Vec<f32>> = (0..nb)
+            .map(|b| {
+                let mean: Vec<f32> = (0..hd)
+                    .map(|d| {
+                        (0..s.block).map(|j| raw[b * s.block + j][d]).sum::<f32>() / s.block as f32
+                    })
+                    .collect();
+                let normed = grouped_norm(&mean, k_norm, hd, eps);
+                rotate(&normed, rope.dims, b * s.block, rope.theta)
+            })
+            .collect();
+        let q = matvec(wq, &h[p * e..][..e]);
+        let heads: Vec<Vec<f32>> = q
+            .chunks_exact(hd)
+            .map(|qh| rotate(&grouped_norm(qh, q_norm, hd, eps), rope.dims, p, rope.theta))
+            .collect();
+        let score = |k: &[f32]| {
+            heads
+                .iter()
+                .map(|qh| qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>().max(0.0))
+                .sum::<f32>()
+                / (hd as f32).sqrt()
+        };
+        let mut ranked: Vec<usize> = (0..nb).collect();
+        ranked.sort_by(|&a, &b| score(&keys[b]).total_cmp(&score(&keys[a])));
+        let mut picked: Vec<usize> = ranked[..max_blocks]
+            .iter()
+            .flat_map(|&b| b * s.block..(b + 1) * s.block)
+            .collect();
+        picked.extend(nb * s.block..=p);
+        picked.sort_unstable();
+        picked
+    }
+
+    /// `Indexer::select`, fed in uneven chunks, against the selection
+    /// recomputed from scratch for every token.
+    #[test]
+    fn test_indexer_selection_matches_reference() {
+        let s = IndexerShape {
+            n_head: 3,
+            head_dim: 8,
+            top_k: 6,
+            block: 3,
+        };
+        let rope = Rope {
+            dims: 4,
+            theta: 10000.0,
+        };
+        let (e, n_tok) = (12, 23);
+        let wq = values(s.n_head * s.head_dim * e, 1);
+        let wk = values(s.head_dim * e, 2);
+        let q_norm: Vec<f32> = values(s.head_dim, 3)
+            .iter()
+            .map(|v| 1.0 + 0.3 * v)
+            .collect();
+        let k_norm: Vec<f32> = values(s.head_dim, 4)
+            .iter()
+            .map(|v| 1.0 + 0.3 * v)
+            .collect();
+        let h = values(n_tok * e, 5);
+        let (bq, bk) = (to_bytes(&wq), to_bytes(&wk));
+        let ix = Indexer {
+            q_proj: f32_mat(&bq, s.n_head * s.head_dim, e),
+            k_proj: f32_mat(&bk, s.head_dim, e),
+            q_norm: q_norm.clone(),
+            k_norm: k_norm.clone(),
+        };
+
+        let mut st = IndexState::default();
+        let mut pos = 0;
+        let mut sparse = 0;
+        for n in [4, 1, 7, 1, 1, 9] {
+            let got = ix
+                .select(s, rope, 1e-6, &h[pos * e..(pos + n) * e], n, pos, &mut st)
+                .unwrap();
+            for t in 0..n {
+                let p = pos + t;
+                let want = reference_selection(s, rope, &wq, &wk, &q_norm, &k_norm, &h, e, p);
+                let got_t: Vec<usize> = match &got {
+                    Some(sel) => sel[t].clone(),
+                    None => (0..=p).collect(),
+                };
+                assert_eq!(got_t, want, "token {p}");
+                if want.len() < p + 1 {
+                    sparse += 1;
+                    // The budget plus the token's own incomplete block.
+                    // always including that incomplete block. A token that
+                    // completes a block has none: its block competes with
+                    // the others, as in llama.cpp's QSA.
+                    assert_eq!(want.len(), s.top_k + (p + 1) % s.block);
+                    let tail = (p + 1) / s.block * s.block;
+                    assert!((tail..=p).all(|i| want.contains(&i)));
+                }
+            }
+            pos += n;
+        }
+        assert_eq!(pos, n_tok);
+        assert!(sparse > 10, "only {sparse} tokens had a selection");
+        assert_eq!(st.raw.len(), n_tok * s.head_dim);
     }
 
     /// `Streams::mix` and `combine` against Hugging Face's
