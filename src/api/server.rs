@@ -38,6 +38,8 @@ pub struct ServerConfig {
     pub port: u16,
     pub model_path: PathBuf,
     pub memory_budget: usize,
+    /// The name to report for the model; by default its file name.
+    pub model_name: Option<String>,
     pub draft_model_path: Option<PathBuf>,
     pub draft_ahead: usize,
     pub adaptive_draft: bool,
@@ -260,12 +262,13 @@ impl ApiServer {
             None
         };
 
-        let model_name = self
-            .config
-            .model_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let model_name = self.config.model_name.clone().unwrap_or_else(|| {
+            self.config
+                .model_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        });
 
         info!(
             "Model loaded: {} ({} layers, {} embd, {} vocab)",

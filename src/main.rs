@@ -37,7 +37,8 @@ struct Cli {
 enum Commands {
     /// Run inference on a GGUF model
     Run {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
 
         /// Memory budget for layer cache (e.g. "8G", "4G", "512M")
@@ -122,12 +123,14 @@ enum Commands {
     },
     /// Show model info from GGUF file
     Info {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
     },
     /// Benchmark SSD streaming and inference throughput
     Bench {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
 
         /// Memory budget
@@ -140,7 +143,8 @@ enum Commands {
     },
     /// Start Ollama-compatible API server
     Serve {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
 
         /// Memory budget for layer cache
@@ -252,7 +256,8 @@ enum Commands {
     },
     /// Interactive multi-turn chat with a model
     Chat {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
 
         /// Memory budget for layer cache (e.g. "8G", "4G", "512M")
@@ -297,7 +302,8 @@ enum Commands {
     },
     /// Evaluate perplexity on a text file (measure model quality)
     Perplexity {
-        /// Path to GGUF model file
+        /// Path to a GGUF model file, or the name of a model Ollama has
+        /// downloaded (e.g. qwen3.5:9b)
         model: PathBuf,
 
         /// Path to text file to evaluate
@@ -352,9 +358,37 @@ fn parse_memory_budget(s: &str) -> Result<usize> {
     }
 }
 
+/// Replace a model given by its Ollama name with the path of its GGUF file,
+/// returning the name.
+fn resolve_model(model: &mut PathBuf) -> Result<Option<String>> {
+    let (path, name) = model::ollama::resolve(model)?;
+    *model = path;
+    Ok(name)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // A model may be given by its Ollama name; find the file Ollama keeps.
+    let ollama_name = match &mut cli.command {
+        Commands::Run {
+            model, draft_model, ..
+        }
+        | Commands::Serve {
+            model, draft_model, ..
+        } => {
+            if let Some(draft) = draft_model {
+                resolve_model(draft)?;
+            }
+            resolve_model(model)?
+        }
+        Commands::Info { model }
+        | Commands::Bench { model, .. }
+        | Commands::Chat { model, .. }
+        | Commands::Perplexity { model, .. } => resolve_model(model)?,
+        _ => None,
+    };
 
     // Check Metal availability on startup
     if metal::compute::MetalCompute::is_available() {
@@ -773,6 +807,7 @@ fn main() -> Result<()> {
                 host,
                 port,
                 model_path: model,
+                model_name: ollama_name,
                 memory_budget: budget,
                 draft_model_path: draft_model,
                 draft_ahead,
