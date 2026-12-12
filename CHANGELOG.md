@@ -18,6 +18,8 @@
 ### Added
 
 - **Qwen3-Next architecture (Qwen3-Coder-Next)** for `run` and `chat` (`src/inference/qwen3next.rs`). This is a hybrid model: three of every four layers use Gated DeltaNet (linear attention with a recurrent state and a short causal convolution), and every fourth layer uses gated full attention. Every layer has a mixture of 512 experts with a shared expert. The prompt is processed in batches: each weight row is decoded once for all prompt tokens, and expert weights once per expert for the tokens routed to it. Both the legacy fused `ssm_in` layout and the split `attn_qkv`/`attn_gate` layout load. Chat keeps the recurrent state and KV cache between turns. Qwen3-Coder-Next Q4_K_M (48 GB, 4 files) on a 16-core laptop with 96 GB RAM: prefill at about 12 tok/s for a 170-token prompt, and decode at 6–8 tok/s.
+- **`serve` reuses earlier turns of a conversation (Qwen3-Next).** Chat clients resend the whole conversation with every message, and the server processed all of it again. It now keeps the model state after each prompt and after each reply, up to 2 GiB, and continues from the longest one the new prompt starts with. In a test, the second turn of a 306-token chat processed 25 tokens in 3 s instead of all 306 (about 30 s).
+- **`serve` handles each connection on its own thread.** Requests that run the model still take turns, but `/api/tags`, `/api/ps`, `/health` and the other informational endpoints no longer wait for a generation to finish (7–22 ms during one, measured). At most 64 connections are open at once; more get 503.
 - **`serve` runs Qwen3-Next models.** `/api/generate`, `/api/chat` and `/v1/chat/completions` (streaming or not) use the Qwen3-Next forward pass and tokenizer instead of the Llama path, which produced garbage for this model. Prompts are wrapped in ChatML (`/api/generate` honours `system` and `raw`), `/api/chat` sends the whole conversation, and `stop` strings end the reply without returning them. The embedding endpoints answer 501 for these models.
 - **Split GGUF files** (`src/model/split_gguf.rs`): `*-00001-of-0000N.gguf` models are opened as one model, with tensors looked up across all parts.
 - **GPT-2 byte-level BPE tokenizer** with the Qwen2 pre-tokenizer (`src/inference/bpe_gpt2.rs`), a port of llama.cpp's `qwen2` split rules, plus special tokens and streaming UTF-8 decoding.
@@ -36,6 +38,7 @@
 
 ### Fixed
 
+- **`serve` ignored request bodies sent with a lowercase `content-length` header**, as Node's fetch sends it. Header names are now matched case-insensitively.
 - **`serve` cut prompts off at the first escaped quote.** Request strings and chat messages are now read with a JSON parser, so `\"`, `\n` and other escapes arrive decoded. Before, a prompt containing `print(\"hi\")` ended at `print(`, and `\n` reached the model as a backslash and an `n`.
 - "Metal GPU not available on this platform" was logged as a warning on every Windows and Linux run. It is now a debug message; the startup banner already says which GPU backend is used.
 - **Wrong RoPE base for Mistral v0.2 and other models.** The Llama path always used a RoPE frequency base of 10000. It now reads `{arch}.rope.freq_base` from the GGUF (1,000,000 for Mistral v0.2), which matters once the context is longer than a few hundred tokens.

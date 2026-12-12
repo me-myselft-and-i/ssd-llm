@@ -202,15 +202,106 @@ pub struct Qwen3Next<'a> {
 /// Per-sequence state: the KV cache of attention layers and the conv and
 /// recurrent states of DeltaNet layers. The default is an empty placeholder,
 /// not a usable state: use [`Qwen3Next::new_state`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct State {
     pub pos: usize,
     layers: Vec<LayerState>,
 }
 
+#[derive(Clone)]
 enum LayerState {
     Attention { k: Vec<f32>, v: Vec<f32> },
     DeltaNet { conv: Vec<f32>, s: Vec<f32> },
+}
+
+impl State {
+    fn bytes(&self) -> usize {
+        let floats: usize = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Attention { k, v } => k.len() + v.len(),
+                LayerState::DeltaNet { conv, s } => conv.len() + s.len(),
+            })
+            .sum();
+        floats * std::mem::size_of::<f32>()
+    }
+}
+
+/// The model's state after `tokens`, kept so that a later prompt starting
+/// with the same tokens doesn't process them again. The recurrent layers
+/// can't be rewound, so a checkpoint is only reusable by an exact prefix.
+#[derive(Clone)]
+pub struct Checkpoint {
+    tokens: Vec<u32>,
+    state: State,
+    /// Logits for the token after `tokens`, when they are known unchanged;
+    /// without them the checkpoint only serves longer prompts.
+    logits: Option<Vec<f32>>,
+}
+
+impl Checkpoint {
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Whether a prompt of `tokens` can continue from this checkpoint.
+    fn continues_into(&self, tokens: &[u32]) -> bool {
+        !self.tokens.is_empty()
+            && tokens.starts_with(&self.tokens)
+            && (tokens.len() > self.tokens.len() || self.logits.is_some())
+    }
+
+    pub fn bytes(&self) -> usize {
+        let extra = self.tokens.len() * 4 + self.logits.as_ref().map_or(0, |l| l.len() * 4);
+        self.state.bytes() + extra
+    }
+}
+
+/// Recent checkpoints, oldest first, within a memory limit.
+pub struct CheckpointCache {
+    entries: Vec<Checkpoint>,
+    max_bytes: usize,
+}
+
+impl CheckpointCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    /// Remove and return the checkpoint that saves the most work for a
+    /// prompt of `tokens`.
+    pub fn take_best(&mut self, tokens: &[u32]) -> Option<Checkpoint> {
+        let best = (0..self.entries.len())
+            .filter(|&i| self.entries[i].continues_into(tokens))
+            .max_by_key(|&i| self.entries[i].tokens.len())?;
+        Some(self.entries.remove(best))
+    }
+
+    /// Add a checkpoint as the most recent, replacing one for the same
+    /// tokens and dropping the oldest ones beyond the memory limit.
+    pub fn insert(&mut self, cp: Checkpoint) {
+        self.entries.retain(|e| e.tokens != cp.tokens);
+        self.entries.push(cp);
+        while self.bytes() > self.max_bytes {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.entries.iter().map(Checkpoint::bytes).sum()
+    }
 }
 
 impl<'a> Qwen3Next<'a> {
@@ -323,6 +414,29 @@ impl<'a> Qwen3Next<'a> {
             vocab,
             cfg,
         })
+    }
+
+    /// Bring a state up to `tokens`, continuing from `from` when its tokens
+    /// are a prefix of them. Returns the state, the logits for the next
+    /// token, and how many tokens were reused instead of processed.
+    pub fn resume(
+        &self,
+        from: Option<Checkpoint>,
+        tokens: &[u32],
+    ) -> Result<(State, Vec<f32>, usize)> {
+        ensure!(!tokens.is_empty(), "nothing to process");
+        if let Some(cp) = from.filter(|cp| cp.continues_into(tokens)) {
+            let reused = cp.tokens.len();
+            let mut state = cp.state;
+            let logits = match cp.logits {
+                Some(logits) if reused == tokens.len() => logits,
+                _ => self.prefill(&mut state, &tokens[reused..])?,
+            };
+            return Ok((state, logits, reused));
+        }
+        let mut state = self.new_state();
+        let logits = self.prefill(&mut state, tokens)?;
+        Ok((state, logits, 0))
     }
 
     pub fn new_state(&self) -> State {
@@ -1180,6 +1294,7 @@ fn swiglu(g: &[f32], u: &[f32]) -> Vec<f32> {
 // ---------------------------------------------------------------------------
 
 /// What generation produced, for the summary line.
+#[derive(Debug, Clone)]
 pub struct GenStats {
     pub prompt_tokens: usize,
     pub prefill_secs: f64,
@@ -1222,7 +1337,35 @@ impl<'a> Session<'a> {
         ensure!(!tokens.is_empty(), "nothing to process");
         let t0 = Instant::now();
         let logits = self.model.prefill(&mut state, tokens)?;
-        Ok(Generation {
+        Ok(self.generation(state, logits, tokens, 0, t0, max_tokens, sampler))
+    }
+
+    /// Like [`start`](Self::start) for a whole prompt, from a fresh state or
+    /// continuing from `from` when the prompt starts with its tokens.
+    pub fn resume<'s>(
+        &'s self,
+        from: Option<Checkpoint>,
+        tokens: &[u32],
+        max_tokens: usize,
+        sampler: &'s Sampler,
+    ) -> Result<Generation<'s, 'a>> {
+        let t0 = Instant::now();
+        let (state, logits, reused) = self.model.resume(from, tokens)?;
+        Ok(self.generation(state, logits, tokens, reused, t0, max_tokens, sampler))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generation<'s>(
+        &'s self,
+        state: State,
+        logits: Vec<f32>,
+        tokens: &[u32],
+        reused_tokens: usize,
+        t0: Instant,
+        max_tokens: usize,
+        sampler: &'s Sampler,
+    ) -> Generation<'s, 'a> {
+        Generation {
             session: self,
             state,
             sampler,
@@ -1235,9 +1378,10 @@ impl<'a> Session<'a> {
             max_tokens,
             done: false,
             prompt_tokens: tokens.len(),
+            reused_tokens,
             prefill_secs: t0.elapsed().as_secs_f64(),
             decode_start: Instant::now(),
-        })
+        }
     }
 
     /// Feed `tokens` and generate until a stop token or `max_tokens`,
@@ -1291,6 +1435,8 @@ pub struct Generation<'s, 'a> {
     max_tokens: usize,
     done: bool,
     prompt_tokens: usize,
+    /// Prompt tokens taken from a checkpoint instead of being processed.
+    reused_tokens: usize,
     prefill_secs: f64,
     decode_start: Instant,
 }
@@ -1344,6 +1490,20 @@ impl Generation<'_, '_> {
         (!rest.is_empty()).then_some(rest)
     }
 
+    /// The state after the prompt, before anything is generated. `None`
+    /// once generation has started.
+    pub fn prompt_checkpoint(&self) -> Option<Checkpoint> {
+        (self.generated.is_empty() && !self.done).then(|| Checkpoint {
+            tokens: self.history.clone(),
+            state: self.state.clone(),
+            logits: Some(self.logits.clone()),
+        })
+    }
+
+    pub fn reused_tokens(&self) -> usize {
+        self.reused_tokens
+    }
+
     pub fn stats(&self) -> GenStats {
         GenStats {
             prompt_tokens: self.prompt_tokens,
@@ -1360,6 +1520,20 @@ impl Generation<'_, '_> {
             self.session.model.forward(&mut self.state, last, false)?;
         }
         Ok((self.state, self.generated))
+    }
+
+    /// Like [`finish`](Self::finish), as a checkpoint after the prompt and
+    /// the reply: a following turn that repeats the reply continues from it.
+    pub fn finish_checkpoint(mut self) -> Result<Checkpoint> {
+        if let Some(last) = self.unfed.take() {
+            self.session.model.forward(&mut self.state, last, false)?;
+        }
+        Ok(Checkpoint {
+            tokens: self.history,
+            state: self.state,
+            // The last logits were changed by the repetition penalties.
+            logits: None,
+        })
     }
 }
 
@@ -1789,6 +1963,108 @@ mod tests {
                 assert_close(&lb, &la);
             }
         }
+    }
+
+    /// Continuing from a checkpoint must give what processing the whole
+    /// prompt gives, and a checkpoint that isn't a prefix must be ignored.
+    #[test]
+    fn test_resume_from_checkpoint_matches_a_fresh_prompt() {
+        let tensors = tiny_tensors(&tiny_config(), 50, true);
+        let model = tiny_model(&tensors);
+        let turn1 = [3u32, 17, 42, 8, 8];
+        let turn2 = [3u32, 17, 42, 8, 8, 25, 1, 49, 30];
+
+        let (_, want, reused) = model.resume(None, &turn2).unwrap();
+        assert_eq!(reused, 0);
+
+        let (state, logits, _) = model.resume(None, &turn1).unwrap();
+        let cp = Checkpoint {
+            tokens: turn1.to_vec(),
+            state,
+            logits: Some(logits.clone()),
+        };
+        let (mut a, got, reused) = model.resume(Some(cp.clone()), &turn2).unwrap();
+        assert_eq!(reused, turn1.len());
+        assert_close(&got, &want);
+        assert_eq!(a.pos, turn2.len());
+
+        // The same prompt again: nothing to process, the stored logits.
+        let (_, same, reused) = model.resume(Some(cp.clone()), &turn1).unwrap();
+        assert_eq!((reused, &same), (turn1.len(), &logits));
+        // ...unless they are unknown, which needs a longer prompt.
+        let no_logits = Checkpoint {
+            logits: None,
+            ..cp.clone()
+        };
+        let (_, again, reused) = model.resume(Some(no_logits), &turn1).unwrap();
+        assert_eq!(reused, 0);
+        assert_close(&again, &logits);
+
+        // A different history is not continued.
+        let other = [3u32, 17, 41, 8, 8, 25];
+        let (mut b, l, reused) = model.resume(Some(cp), &other).unwrap();
+        assert_eq!(reused, 0);
+        let (_, fresh, _) = model.resume(None, &other).unwrap();
+        assert_close(&l, &fresh);
+
+        // Decoding goes on from the resumed state like from any other.
+        let la = model.forward(&mut a, 11, true).unwrap().unwrap();
+        let mut c = model.new_state();
+        model.prefill(&mut c, &turn2).unwrap();
+        let lc = model.forward(&mut c, 11, true).unwrap().unwrap();
+        assert_close(&la, &lc);
+        model.forward(&mut b, 11, false).unwrap();
+    }
+
+    fn checkpoint(tokens: &[u32], logits: bool) -> Checkpoint {
+        Checkpoint {
+            tokens: tokens.to_vec(),
+            state: State {
+                pos: tokens.len(),
+                layers: vec![LayerState::Attention {
+                    k: vec![0.0; 100],
+                    v: vec![0.0; 100],
+                }],
+            },
+            logits: logits.then(|| vec![0.0; 10]),
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_cache_picks_the_longest_usable_prefix() {
+        let mut cache = CheckpointCache::new(usize::MAX);
+        cache.insert(checkpoint(&[1, 2], true));
+        cache.insert(checkpoint(&[1, 2, 3, 4], false));
+        cache.insert(checkpoint(&[9], true));
+        assert_eq!(
+            cache.take_best(&[1, 2, 3, 4, 5]).unwrap().tokens(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(cache.len(), 2);
+        // Equal length needs logits; [1, 2] has them.
+        cache.insert(checkpoint(&[1, 2, 3, 4], false));
+        assert_eq!(cache.take_best(&[1, 2, 3, 4]).unwrap().tokens(), [1, 2]);
+        assert!(cache.take_best(&[7, 7]).is_none());
+        assert!(cache.take_best(&[]).is_none());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn test_checkpoint_cache_evicts_oldest_beyond_its_limit() {
+        let one = checkpoint(&[1], true).bytes();
+        let mut cache = CheckpointCache::new(2 * one + one / 2);
+        cache.insert(checkpoint(&[1], true));
+        cache.insert(checkpoint(&[2], true));
+        cache.insert(checkpoint(&[1], true)); // replaces, now newest
+        assert_eq!(cache.len(), 2);
+        cache.insert(checkpoint(&[3], true));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.take_best(&[2, 0]).is_none(), "oldest was dropped");
+        assert!(cache.take_best(&[1, 0]).is_some());
+        // A checkpoint bigger than the whole limit isn't kept.
+        let mut small = CheckpointCache::new(one / 2);
+        small.insert(checkpoint(&[1], true));
+        assert!(small.is_empty());
     }
 
     /// Logits must actually depend on earlier tokens through both the
