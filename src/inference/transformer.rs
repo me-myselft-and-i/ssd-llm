@@ -1,6 +1,6 @@
 //! Transformer forward pass — layer-by-layer streaming inference with KV cache
 
-use crate::cuda::QMatrix;
+use crate::cuda::{DecodeLayer, DecodeShape, QMatrix};
 use crate::inference::attention::multi_head_attention_fused_rope;
 use crate::inference::feed_forward::{feed_forward, feed_forward_gpu};
 use crate::inference::kv_cache::KvCache;
@@ -575,6 +575,52 @@ fn gpu_layer<'a>(
     })
 }
 
+/// Every layer as a [`DecodeLayer`], for decoding a token entirely on the
+/// GPU. `None` if any layer lacks a tensor or has a shape this path doesn't
+/// handle.
+fn decode_layers<'a>(
+    gguf: &GgufFile,
+    streamer: &'a SsdStreamer,
+    n_embd: usize,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Option<Vec<DecodeLayer<'a>>> {
+    (0..gguf.n_layers())
+        .map(|li| {
+            let tensor = |suffix: &str| gguf.find_tensor(&format!("blk.{li}.{suffix}"));
+            // GGUF dimensions are [cols, rows]; norms are one row.
+            let mat = |suffix: &str, rows: usize, cols: usize| -> Option<QMatrix<'a>> {
+                let ti = tensor(suffix)?;
+                let dims_ok = if rows == 1 {
+                    ti.dimensions == [cols as u64]
+                } else {
+                    ti.dimensions == [cols as u64, rows as u64]
+                };
+                dims_ok.then_some(())?;
+                Some(QMatrix {
+                    data: streamer.tensor_bytes(ti).ok()?,
+                    dtype: ti.dtype,
+                    rows,
+                    cols,
+                })
+            };
+            let n_ff = *tensor("ffn_gate.weight")?.dimensions.get(1)? as usize;
+            let layer = DecodeLayer {
+                q: mat("attn_q.weight", q_dim, n_embd)?,
+                k: mat("attn_k.weight", kv_dim, n_embd)?,
+                v: mat("attn_v.weight", kv_dim, n_embd)?,
+                o: mat("attn_output.weight", n_embd, q_dim)?,
+                gate: mat("ffn_gate.weight", n_ff, n_embd)?,
+                up: mat("ffn_up.weight", n_ff, n_embd)?,
+                down: mat("ffn_down.weight", n_embd, n_ff)?,
+                attn_norm: mat("attn_norm.weight", 1, n_embd)?,
+                ffn_norm: mat("ffn_norm.weight", 1, n_embd)?,
+            };
+            layer.fits(n_embd, q_dim, kv_dim).then_some(layer)
+        })
+        .collect()
+}
+
 /// One layer of prefill for all prompt tokens at once: batched Q/K/V, output
 /// and FFN projections (GPU via CUDA when available, else multi-threaded
 /// CPU), with each token's causal attention computed in parallel.
@@ -803,6 +849,26 @@ fn forward_pass(
     let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
     // LoRA edits the decoded f32 weights, so it needs the f32 path.
     let try_gpu_layers = metal_gpu.is_none() && moe_config.is_none() && lora.is_none();
+
+    // When the whole model fits in VRAM, the token runs through every layer
+    // there in one round trip.
+    if try_gpu_layers {
+        if let (Some(cuda), Some(layers)) = (
+            crate::cuda::CudaGpu::global(),
+            decode_layers(gguf, streamer, n_embd, q_dim, kv_dim),
+        ) {
+            let shape = DecodeShape {
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_theta,
+                eps: RMS_NORM_EPS,
+            };
+            if cuda.decode_token(&layers, &shape, kv_cache, hidden_state, position) {
+                return Ok(());
+            }
+        }
+    }
 
     for layer_idx in 0..n_layers {
         // Issue prefetch for next layer(s)
@@ -1759,6 +1825,215 @@ mod tests {
                     "token {t}: gpu {a} vs cpu {b}"
                 );
             }
+        }
+    }
+
+    /// Decoding whole tokens on the GPU must match the per-layer CPU path,
+    /// for the hidden state and for every K/V row it appends: after a long
+    /// CPU prefill (so the VRAM copy of the cache is filled, then grown past
+    /// its first size), after a rollback that replaces cached rows, and after
+    /// tokens the CPU appended in between.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_gpu_decode_token_matches_cpu_layers() {
+        use crate::cuda::random_quant_matrix;
+        use crate::inference::kv_cache::KvCache;
+        use crate::model::gguf::GgmlType;
+        let Some(cuda) = crate::cuda::CudaGpu::global() else {
+            eprintln!("skipping: no CUDA GPU");
+            return;
+        };
+        let (n_layers, n_embd, n_head, n_head_kv, head_dim, n_ff) = (3, 256, 4, 2, 64, 512);
+        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+        let shapes = [
+            (GgmlType::Q4K, q_dim, n_embd),
+            (GgmlType::Q4K, kv_dim, n_embd),
+            (GgmlType::Q6K, kv_dim, n_embd),
+            (GgmlType::Q5K, n_embd, q_dim),
+            (GgmlType::Q4K, n_ff, n_embd),
+            (GgmlType::Q8_0, n_ff, n_embd),
+            (GgmlType::Q6K, n_embd, n_ff),
+        ];
+        // Per layer: 7 matrices, then the attention and FFN norms as bytes.
+        let blobs: Vec<Vec<Vec<u8>>> = (0..n_layers)
+            .map(|l| {
+                let mut v: Vec<Vec<u8>> = shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(t, r, c))| {
+                        random_quant_matrix(t, r, c, 300 + 10 * l as u64 + i as u64)
+                    })
+                    .collect();
+                for seed in [7, 8] {
+                    let norm = data(n_embd, seed + 2 * l as u32);
+                    v.push(norm.iter().flat_map(|x| x.to_le_bytes()).collect());
+                }
+                v
+            })
+            .collect();
+        let m = |l: usize, i: usize| {
+            let (dtype, rows, cols) = match shapes.get(i) {
+                Some(&s) => s,
+                None => (GgmlType::F32, 1, n_embd),
+            };
+            QMatrix {
+                data: &blobs[l][i],
+                dtype,
+                rows,
+                cols,
+            }
+        };
+        let layers: Vec<DecodeLayer> = (0..n_layers)
+            .map(|l| DecodeLayer {
+                q: m(l, 0),
+                k: m(l, 1),
+                v: m(l, 2),
+                o: m(l, 3),
+                gate: m(l, 4),
+                up: m(l, 5),
+                down: m(l, 6),
+                attn_norm: m(l, 7),
+                ffn_norm: m(l, 8),
+            })
+            .collect();
+        let dec: Vec<Vec<Vec<f32>>> = (0..n_layers)
+            .map(|l| {
+                (0..7)
+                    .map(|i| {
+                        let q = m(l, i);
+                        crate::model::dequant::dequantize(q.data, q.dtype, q.rows * q.cols).unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let norms: Vec<[Vec<f32>; 2]> = (0..n_layers)
+            .map(|l| {
+                [
+                    data(n_embd, 7 + 2 * l as u32),
+                    data(n_embd, 8 + 2 * l as u32),
+                ]
+            })
+            .collect();
+        // The CPU path: every layer through layer_batched with f32 weights.
+        let cpu_step = |kv: &mut KvCache, hidden: &mut [Vec<f32>], pos: usize| {
+            for l in 0..n_layers {
+                let w = F32Weights {
+                    wq: &dec[l][0],
+                    wk: &dec[l][1],
+                    wv: &dec[l][2],
+                    wo: &dec[l][3],
+                    wg: &dec[l][4],
+                    wu: &dec[l][5],
+                    wd: &dec[l][6],
+                    n_embd,
+                    q_dim,
+                    kv_dim,
+                    compute: None,
+                };
+                let [an, fnorm] = &norms[l];
+                layer_batched(
+                    &w,
+                    an,
+                    fnorm,
+                    hidden,
+                    kv.layer_mut(l),
+                    pos,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    TEST_ROPE_THETA,
+                );
+            }
+        };
+        let shape = DecodeShape {
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_theta: TEST_ROPE_THETA,
+            eps: RMS_NORM_EPS,
+        };
+        let close = |what: &str, got: &[f32], want: &[f32]| {
+            assert_eq!(got.len(), want.len(), "{what}");
+            let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (a - b).abs() <= 2e-4 * scale,
+                    "{what} [{i}]: gpu {a} vs cpu {b}"
+                );
+            }
+        };
+        // A long prompt, to grow the VRAM copy past its first size, and a
+        // short one, where one stale cached row changes the output a lot.
+        for prompt_len in [250u32, 5] {
+            let new_cache = || KvCache::new(n_layers, n_head_kv, head_dim, 4096);
+            let (mut gpu_kv, mut cpu_kv) = (new_cache(), new_cache());
+            // Both caches get the same CPU prefill; only the GPU's uses decode_token.
+            let prompt: Vec<Vec<f32>> = (0..prompt_len).map(|t| data(n_embd, 1000 + t)).collect();
+            for kv in [&mut gpu_kv, &mut cpu_kv] {
+                let mut h = prompt.clone();
+                cpu_step(kv, &mut h, 0);
+            }
+            let decode = |gpu_kv: &mut KvCache, cpu_kv: &mut KvCache, seed: u32, what: &str| {
+                let pos = cpu_kv.seq_len();
+                let x = data(n_embd, seed);
+                let mut got = x.clone();
+                assert!(
+                    cuda.decode_token(&layers, &shape, gpu_kv, &mut got, pos),
+                    "{what}: decode_token declined"
+                );
+                let mut want = vec![x];
+                cpu_step(cpu_kv, &mut want, pos);
+                close(what, &got, &want[0]);
+                for l in 0..n_layers {
+                    let (g, c) = (gpu_kv.layer(l), cpu_kv.layer(l));
+                    assert_eq!(g.seq_len(), c.seq_len(), "{what}: layer {l} length");
+                    close(&format!("{what}: layer {l} K"), &g.keys[pos], &c.keys[pos]);
+                    close(
+                        &format!("{what}: layer {l} V"),
+                        &g.values[pos],
+                        &c.values[pos],
+                    );
+                }
+            };
+            // From 250 positions this crosses 256, where the VRAM copy grows.
+            for t in 0..10 {
+                decode(&mut gpu_kv, &mut cpu_kv, 2000 + t, &format!("decode {t}"));
+            }
+            // Replace the last four rows with different tokens.
+            let back = gpu_kv.seq_len() - 4;
+            gpu_kv.rollback(back);
+            cpu_kv.rollback(back);
+            for t in 0..3 {
+                decode(
+                    &mut gpu_kv,
+                    &mut cpu_kv,
+                    3000 + t,
+                    &format!("after rollback {t}"),
+                );
+            }
+            // Tokens appended by the CPU path, then the GPU again: first plain,
+            // then over rolled-back rows the VRAM copy still holds old values for.
+            let cpu_tokens = |gpu_kv: &mut KvCache, cpu_kv: &mut KvCache, seed: u32| {
+                for t in 0..2 {
+                    let pos = cpu_kv.seq_len();
+                    for kv in [&mut *gpu_kv, &mut *cpu_kv] {
+                        let mut h = vec![data(n_embd, seed + t)];
+                        cpu_step(kv, &mut h, pos);
+                    }
+                }
+            };
+            cpu_tokens(&mut gpu_kv, &mut cpu_kv, 4000);
+            decode(&mut gpu_kv, &mut cpu_kv, 5000, "after CPU tokens");
+            let back = gpu_kv.seq_len() - 3;
+            gpu_kv.rollback(back);
+            cpu_kv.rollback(back);
+            cpu_tokens(&mut gpu_kv, &mut cpu_kv, 6000);
+            decode(
+                &mut gpu_kv,
+                &mut cpu_kv,
+                7000,
+                "after rollback and CPU tokens",
+            );
         }
     }
 

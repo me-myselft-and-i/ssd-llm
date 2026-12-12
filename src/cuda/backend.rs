@@ -1,7 +1,8 @@
 //! cudarc-based implementation of the CUDA backend (feature `cuda`).
 
 use super::cache::{weight_key, WeightCache, WeightKey};
-use super::{QMatrix, MIN_GPU_ELEMENTS};
+use super::{DecodeLayer, DecodeShape, QMatrix, MIN_GPU_ELEMENTS};
+use crate::inference::kv_cache::{KvCache, LayerKvCache};
 use crate::model::gguf::GgmlType;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
@@ -30,6 +31,10 @@ const F16_OVERFLOW: f32 = 65520.0;
 const QTOK_TILE: usize = 8;
 /// Weights per superblock of the quantized kernels; in_dim must be a multiple.
 const QK_SUPER: usize = 256;
+/// The VRAM copy of the KV cache grows in steps of this many positions.
+const KV_CHUNK: usize = 256;
+/// VRAM left free when sizing the KV copy, for the driver and scratch.
+const KV_HEADROOM: usize = 256 << 20;
 
 /// Quantized formats with GPU kernels, in the order of `QUANT_KERNELS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +71,32 @@ enum DevWeight {
         buf: CudaSlice<u16>,
         fmt: QFmt,
     },
+    /// An RMSNorm weight vector, kept as f32.
+    Norm(CudaSlice<f32>),
+}
+
+/// A copy of a [`KvCache`] in VRAM, owned by the cache itself so it lives and
+/// dies with it: for each layer, `cap` rows of K and of V (`kv_dim` floats
+/// each). The CPU cache stays authoritative; this holds the first
+/// `mirrored[layer]` positions of it.
+#[derive(Default)]
+pub struct GpuKv {
+    k: Option<CudaSlice<f32>>,
+    v: Option<CudaSlice<f32>>,
+    cap: usize,
+    kv_dim: usize,
+    mirrored: Vec<usize>,
+}
+
+/// Cache keys of one [`DecodeLayer`]'s weights.
+struct DecodeKeys {
+    q: WeightKey,
+    k: WeightKey,
+    v: WeightKey,
+    o: WeightKey,
+    ffn: [WeightKey; 3],
+    attn_norm: WeightKey,
+    ffn_norm: WeightKey,
 }
 
 /// The format a matrix is kept in on the GPU: its own, when there is a
@@ -114,6 +145,9 @@ struct Inner {
     silu_mul: CudaFunction,
     add: CudaFunction,
     rms_norm: CudaFunction,
+    rope: CudaFunction,
+    kv_store: CudaFunction,
+    attn: CudaFunction,
     /// `[matvec, matmul]` for each `QFmt`.
     qkernels: Vec<[CudaFunction; 2]>,
     cache: WeightCache<DevWeight>,
@@ -543,16 +577,83 @@ impl CudaGpu {
                 let mut tmp = unsafe { g.stream.alloc::<f32>(n) }?;
                 let mut xs = unsafe { g.stream.alloc::<f32>(n) }?;
                 g.launch_w(g.dev(&ko), &a, &mut tmp.slice_mut(..), n_embd, q_dim, nt)?;
-                g.launch_add(&mut h, &tmp, n)?;
-                g.launch_rms_norm(&h, &norm, &mut xs, n_embd, nt, eps)?;
+                g.launch_add(&mut h.slice_mut(..), &tmp.slice(..), n)?;
+                g.launch_rms_norm(&h.slice(..), &norm, &mut xs.slice_mut(..), n_embd, nt, eps)?;
                 g.ffn_dev(&ks, &xs.slice(..), &mut tmp.slice_mut(..), n_ff, n_embd, nt)?;
-                g.launch_add(&mut h, &tmp, n)?;
+                g.launch_add(&mut h.slice_mut(..), &tmp.slice(..), n)?;
                 result.extend(g.stream.clone_dtoh(&h)?);
             }
             Ok(Some(result))
         })
         .map(|r| hidden[..r.len()].copy_from_slice(&r))
         .is_some()
+    }
+
+    /// Run one token through every layer on the GPU: `hidden` (the token's
+    /// embedding) becomes the last layer's output, and the token's K and V
+    /// are appended to `kv` for each layer. RoPE uses `position`; the token
+    /// goes in the cache after its current contents.
+    ///
+    /// One upload and one download per token, against two per layer for the
+    /// per-layer entry points. The KV cache is copied to VRAM once and then
+    /// kept in step. Returns `false`, changing nothing, if the layers don't
+    /// all fit in VRAM (or the shapes don't fit this path).
+    pub fn decode_token(
+        &self,
+        layers: &[DecodeLayer],
+        shape: &DecodeShape,
+        kv: &mut KvCache,
+        hidden: &mut [f32],
+        position: usize,
+    ) -> bool {
+        let (n_layers, n_embd) = (layers.len(), hidden.len());
+        let DecodeShape {
+            n_head,
+            n_head_kv,
+            head_dim,
+            ..
+        } = *shape;
+        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+        let seq = kv.seq_len();
+        let max_len = kv.max_seq_len();
+        if n_layers == 0
+            || n_layers != kv.n_layers()
+            || n_head == 0
+            || n_head_kv == 0
+            || !head_dim.is_multiple_of(2)
+            || !layers.iter().all(|l| l.fits(n_embd, q_dim, kv_dim))
+            || (0..n_layers).any(|l| kv.layer(l).seq_len() != seq)
+        {
+            return false;
+        }
+        let (kv_layers, gpu_kv) = kv.parts_mut();
+        let out = self.run(|g| {
+            let Some(keys) = g.resident_decode(layers)? else {
+                return Ok(None);
+            };
+            if !g.ensure_kv(gpu_kv, n_layers, kv_dim, seq + 1, max_len)?
+                || !g.sync_kv(gpu_kv, kv_layers)?
+            {
+                return Ok(None);
+            }
+            g.decode_dev(layers, &keys, gpu_kv, hidden, seq, position, shape)
+                .map(Some)
+        });
+        let Some(out) = out else {
+            return false;
+        };
+        hidden.copy_from_slice(&out[..n_embd]);
+        for (l, layer) in kv_layers.iter_mut().enumerate() {
+            let at = n_embd + l * 2 * kv_dim;
+            layer.append(
+                out[at..at + kv_dim].to_vec(),
+                out[at + kv_dim..at + 2 * kv_dim].to_vec(),
+            );
+            // The new row was written to VRAM by the kernel.
+            gpu_kv.mirrored[l] = layer.seq_len();
+            layer.mark_unchanged();
+        }
+        true
     }
 
     /// Lock the context, run `f`, and turn driver errors into a permanent CPU
@@ -600,7 +701,9 @@ impl Inner {
     fn weight(&self, key: &WeightKey) -> &CudaSlice<u16> {
         match self.dev(key) {
             DevWeight::F16(b) => b,
-            DevWeight::Quant { .. } => unreachable!("f32 weights are stored as fp16"),
+            DevWeight::Quant { .. } | DevWeight::Norm(_) => {
+                unreachable!("f32 weights are stored as fp16")
+            }
         }
     }
 
@@ -680,6 +783,7 @@ impl Inner {
                 unsafe { b.launch(cfg) }?;
                 Ok(())
             }
+            DevWeight::Norm(_) => unreachable!("norm weights are not matrices"),
         }
     }
 
@@ -769,8 +873,8 @@ impl Inner {
     /// In place: h += o over the first `n` elements.
     fn launch_add(
         &self,
-        h: &mut CudaSlice<f32>,
-        o: &CudaSlice<f32>,
+        h: &mut CudaViewMut<f32>,
+        o: &CudaView<f32>,
         n: usize,
     ) -> Result<(), DriverError> {
         assert!(h.len() >= n && o.len() >= n);
@@ -786,9 +890,9 @@ impl Inner {
     /// y = rms_norm(x) * w for `nt` rows of `n`.
     fn launch_rms_norm(
         &self,
-        x: &CudaSlice<f32>,
+        x: &CudaView<f32>,
         w: &CudaView<f32>,
-        y: &mut CudaSlice<f32>,
+        y: &mut CudaViewMut<f32>,
         n: usize,
         nt: usize,
         eps: f32,
@@ -822,6 +926,352 @@ impl Inner {
         // SAFETY: argument types and order match `silu_mul`; both buffers
         // hold at least `n` elements (checked above).
         unsafe { b.launch(elementwise_cfg(n)) }?;
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// Make an F32 vector (a GGUF norm weight) resident. `Ok(None)` if it
+    /// can't be cached right now.
+    fn resident_norm(&mut self, m: &QMatrix) -> Result<Option<WeightKey>, DriverError> {
+        let key = qmatrix_key(m);
+        let stream = self.stream.clone();
+        let upload = || {
+            let (words, _) = m.data.as_chunks::<4>();
+            let w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            stream
+                .clone_htod(&w)
+                .map(DevWeight::Norm)
+                .map_err(UploadError::Driver)
+        };
+        match self.cache.ensure(key, m.data.len(), upload) {
+            Ok(true) => Ok(Some(key)),
+            Ok(false) | Err(UploadError::NotFp16) => Ok(None),
+            Err(UploadError::Driver(e)) => Err(e),
+        }
+    }
+
+    fn norm(&self, key: &WeightKey) -> CudaView<'_, f32> {
+        match self.dev(key) {
+            DevWeight::Norm(b) => b.slice(..),
+            _ => unreachable!("norm keys hold norm weights"),
+        }
+    }
+
+    /// Make every weight of `layers` resident, or none if they don't all fit.
+    fn resident_decode(
+        &mut self,
+        layers: &[DecodeLayer],
+    ) -> Result<Option<Vec<DecodeKeys>>, DriverError> {
+        fn matrices<'a>(l: &DecodeLayer<'a>) -> [QMatrix<'a>; 7] {
+            [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+        }
+        let missing: usize = layers
+            .iter()
+            .flat_map(|l| {
+                let norms = [
+                    (l.attn_norm, l.attn_norm.data.len()),
+                    (l.ffn_norm, l.ffn_norm.data.len()),
+                ];
+                matrices(l)
+                    .map(|m| (m, device_bytes(&m)))
+                    .into_iter()
+                    .chain(norms)
+            })
+            .filter(|(m, _)| !self.cache.contains(&qmatrix_key(m)))
+            .map(|(_, bytes)| bytes)
+            .sum();
+        if missing > 0 && !self.cache.can_admit(missing) {
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(layers.len());
+        for l in layers {
+            let mut q = |m: &QMatrix| self.resident_q(m);
+            let (Some(kq), Some(kk), Some(kv), Some(ko)) = (q(&l.q)?, q(&l.k)?, q(&l.v)?, q(&l.o)?)
+            else {
+                return Ok(None);
+            };
+            let Some(ffn) = self.resident_ffn(&l.gate, &l.up, &l.down)? else {
+                return Ok(None);
+            };
+            let (Some(attn_norm), Some(ffn_norm)) = (
+                self.resident_norm(&l.attn_norm)?,
+                self.resident_norm(&l.ffn_norm)?,
+            ) else {
+                return Ok(None);
+            };
+            keys.push(DecodeKeys {
+                q: kq,
+                k: kk,
+                v: kv,
+                o: ko,
+                ffn,
+                attn_norm,
+                ffn_norm,
+            });
+        }
+        Ok(Some(keys))
+    }
+
+    /// Size `kv` for at least `needed` positions of `n_layers` layers. Growing
+    /// it starts a fresh copy, filled again by `sync_kv`. `Ok(false)` if there
+    /// isn't enough free VRAM.
+    fn ensure_kv(
+        &self,
+        kv: &mut GpuKv,
+        n_layers: usize,
+        kv_dim: usize,
+        needed: usize,
+        max_len: usize,
+    ) -> Result<bool, DriverError> {
+        if kv.k.is_some()
+            && kv.cap >= needed
+            && kv.kv_dim == kv_dim
+            && kv.mirrored.len() == n_layers
+        {
+            return Ok(true);
+        }
+        let cap = needed
+            .next_multiple_of(KV_CHUNK)
+            .max(kv.cap * 2)
+            .min(max_len.max(needed));
+        *kv = GpuKv::default();
+        let n = n_layers * cap * kv_dim;
+        let (free, _) = self.ctx.mem_get_info()?;
+        if free < 2 * n * std::mem::size_of::<f32>() + KV_HEADROOM {
+            return Ok(false);
+        }
+        // SAFETY: rows are only read after `sync_kv` or the decode wrote them.
+        kv.k = Some(unsafe { self.stream.alloc::<f32>(n) }?);
+        kv.v = Some(unsafe { self.stream.alloc::<f32>(n) }?);
+        kv.cap = cap;
+        kv.kv_dim = kv_dim;
+        kv.mirrored = vec![0; n_layers];
+        Ok(true)
+    }
+
+    /// Upload the rows of `layers` that `kv` doesn't hold yet, or that changed
+    /// since it did. `Ok(false)` if a row has the wrong length.
+    fn sync_kv(&self, kv: &mut GpuKv, layers: &mut [LayerKvCache]) -> Result<bool, DriverError> {
+        let (cap, kv_dim) = (kv.cap, kv.kv_dim);
+        let (Some(kb), Some(vb)) = (kv.k.as_mut(), kv.v.as_mut()) else {
+            return Ok(false);
+        };
+        for (l, layer) in layers.iter_mut().enumerate() {
+            let len = layer.seq_len();
+            let from = kv.mirrored[l].min(layer.unchanged_prefix());
+            if from < len {
+                let rows = [&layer.keys[from..len], &layer.values[from..len]];
+                if rows
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .any(|r| r.len() != kv_dim)
+                {
+                    return Ok(false);
+                }
+                let span = l * cap * kv_dim + from * kv_dim..l * cap * kv_dim + len * kv_dim;
+                for (rows, buf) in rows.into_iter().zip([&mut *kb, &mut *vb]) {
+                    let host = rows.concat();
+                    self.stream
+                        .memcpy_htod(&host, &mut buf.slice_mut(span.clone()))?;
+                }
+            }
+            kv.mirrored[l] = len;
+            layer.mark_unchanged();
+        }
+        Ok(true)
+    }
+
+    /// The decode of one token through all `layers`, on device. Returns the
+    /// output hidden state followed by each layer's new K and V row.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_dev(
+        &self,
+        layers: &[DecodeLayer],
+        keys: &[DecodeKeys],
+        kv: &mut GpuKv,
+        hidden: &[f32],
+        seq: usize,
+        position: usize,
+        shape: &DecodeShape,
+    ) -> Result<Vec<f32>, DriverError> {
+        let DecodeShape {
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_theta,
+            eps,
+        } = *shape;
+        let (n_embd, n_layers) = (hidden.len(), layers.len());
+        let (q_dim, kv_dim) = (n_head * head_dim, n_head_kv * head_dim);
+        let (seq_len, layer_len) = (seq + 1, kv.cap * kv_dim);
+        let (Some(kb), Some(vb)) = (kv.k.as_mut(), kv.v.as_mut()) else {
+            unreachable!("ensure_kv allocated both");
+        };
+        let mut x = self.stream.clone_htod(hidden)?;
+        // SAFETY: each buffer is written in full before it is read.
+        let mut xn = unsafe { self.stream.alloc::<f32>(n_embd) }?;
+        let mut qkv = unsafe { self.stream.alloc::<f32>(q_dim + 2 * kv_dim) }?;
+        let mut attn = unsafe { self.stream.alloc::<f32>(q_dim) }?;
+        let mut tmp = unsafe { self.stream.alloc::<f32>(n_embd) }?;
+        let mut scores = unsafe { self.stream.alloc::<f32>(n_head * seq_len) }?;
+        let mut out = unsafe { self.stream.alloc::<f32>(n_embd + n_layers * 2 * kv_dim) }?;
+        for (l, (layer, k)) in layers.iter().zip(keys).enumerate() {
+            self.launch_rms_norm(
+                &x.slice(..),
+                &self.norm(&k.attn_norm),
+                &mut xn.slice_mut(..),
+                n_embd,
+                1,
+                eps,
+            )?;
+            let projections = [
+                (&k.q, 0..q_dim),
+                (&k.k, q_dim..q_dim + kv_dim),
+                (&k.v, q_dim + kv_dim..q_dim + 2 * kv_dim),
+            ];
+            for (key, range) in projections {
+                let rows = range.len();
+                self.launch_w(
+                    self.dev(key),
+                    &xn.slice(..),
+                    &mut qkv.slice_mut(range),
+                    rows,
+                    n_embd,
+                    1,
+                )?;
+            }
+            self.launch_rope(
+                &mut qkv.slice_mut(..q_dim + kv_dim),
+                n_head + n_head_kv,
+                head_dim,
+                position,
+                rope_theta,
+            )?;
+            let row = l * layer_len + seq * kv_dim;
+            let new_kv = n_embd + l * 2 * kv_dim;
+            self.launch_kv_store(
+                &qkv.slice(q_dim..),
+                &mut kb.slice_mut(row..row + kv_dim),
+                &mut vb.slice_mut(row..row + kv_dim),
+                &mut out.slice_mut(new_kv..new_kv + 2 * kv_dim),
+                kv_dim,
+            )?;
+            let cached = l * layer_len..l * layer_len + seq_len * kv_dim;
+            self.launch_attn(
+                &qkv.slice(..q_dim),
+                &kb.slice(cached.clone()),
+                &vb.slice(cached),
+                &mut attn.slice_mut(..),
+                &mut scores.slice_mut(..),
+                seq_len,
+                shape,
+            )?;
+            self.launch_w(
+                self.dev(&k.o),
+                &attn.slice(..),
+                &mut tmp.slice_mut(..),
+                n_embd,
+                q_dim,
+                1,
+            )?;
+            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n_embd)?;
+            self.launch_rms_norm(
+                &x.slice(..),
+                &self.norm(&k.ffn_norm),
+                &mut xn.slice_mut(..),
+                n_embd,
+                1,
+                eps,
+            )?;
+            self.ffn_dev(
+                &k.ffn,
+                &xn.slice(..),
+                &mut tmp.slice_mut(..),
+                layer.gate.rows,
+                n_embd,
+                1,
+            )?;
+            self.launch_add(&mut x.slice_mut(..), &tmp.slice(..), n_embd)?;
+        }
+        self.stream.memcpy_dtod(&x, &mut out.slice_mut(..n_embd))?;
+        self.stream.clone_dtoh(&out)
+    }
+
+    /// RoPE in place on `n_heads` consecutive heads of `x`.
+    fn launch_rope(
+        &self,
+        x: &mut CudaViewMut<f32>,
+        n_heads: usize,
+        head_dim: usize,
+        position: usize,
+        theta: f32,
+    ) -> Result<(), DriverError> {
+        let pairs = n_heads * head_dim / 2;
+        assert!(x.len() >= n_heads * head_dim);
+        let (nh, hd, pos) = (n_heads as i32, head_dim as i32, position as i32);
+        let mut b = self.stream.launch_builder(&self.rope);
+        b.arg(x).arg(&nh).arg(&hd).arg(&pos).arg(&theta);
+        // SAFETY: argument types and order match `rope_pairs`; x holds
+        // n_heads * head_dim elements (asserted).
+        unsafe { b.launch(elementwise_cfg(pairs)) }?;
+        Ok(())
+    }
+
+    /// Copy `kv` (K then V) to the cache rows and to `out`.
+    fn launch_kv_store(
+        &self,
+        kv: &CudaView<f32>,
+        k_row: &mut CudaViewMut<f32>,
+        v_row: &mut CudaViewMut<f32>,
+        out: &mut CudaViewMut<f32>,
+        kv_dim: usize,
+    ) -> Result<(), DriverError> {
+        assert!(kv.len() >= 2 * kv_dim && out.len() >= 2 * kv_dim);
+        assert!(k_row.len() >= kv_dim && v_row.len() >= kv_dim);
+        let d = kv_dim as i32;
+        let mut b = self.stream.launch_builder(&self.kv_store);
+        b.arg(kv).arg(k_row).arg(v_row).arg(out).arg(&d);
+        // SAFETY: argument types and order match `kv_store`; sizes asserted.
+        unsafe { b.launch(elementwise_cfg(2 * kv_dim)) }?;
+        Ok(())
+    }
+
+    /// Attention of the query heads in `q` over `seq_len` rows of `k`, `v`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_attn(
+        &self,
+        q: &CudaView<f32>,
+        k: &CudaView<f32>,
+        v: &CudaView<f32>,
+        out: &mut CudaViewMut<f32>,
+        scores: &mut CudaViewMut<f32>,
+        seq_len: usize,
+        shape: &DecodeShape,
+    ) -> Result<(), DriverError> {
+        let (n_head, n_head_kv, head_dim) = (shape.n_head, shape.n_head_kv, shape.head_dim);
+        let kv_dim = n_head_kv * head_dim;
+        assert!(q.len() >= n_head * head_dim && out.len() >= n_head * head_dim);
+        assert!(k.len() >= seq_len * kv_dim && v.len() >= seq_len * kv_dim);
+        assert!(scores.len() >= n_head * seq_len);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let (sl, nh, nkv, hd) = (
+            seq_len as i32,
+            n_head as i32,
+            n_head_kv as i32,
+            head_dim as i32,
+        );
+        let mut b = self.stream.launch_builder(&self.attn);
+        b.arg(q).arg(k).arg(v).arg(out).arg(scores);
+        b.arg(&sl).arg(&sl).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
+        let cfg = LaunchConfig {
+            grid_dim: (n_head as u32, 1, 1),
+            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: argument types and order match `attn_decode` (one block per
+        // head, scores stride = seq_len); sizes asserted above.
+        unsafe { b.launch(cfg) }?;
         Ok(())
     }
 }
@@ -1078,6 +1528,9 @@ fn init_device() -> Result<CudaGpu, String> {
     let silu_mul = load("silu_mul")?;
     let add = load("add_inplace")?;
     let rms_norm = load("rms_norm_rows")?;
+    let rope = load("rope_pairs")?;
+    let kv_store = load("kv_store")?;
+    let attn = load("attn_decode")?;
     let qkernels = QFMT_NAMES
         .iter()
         .map(|n| Ok([load(&format!("matvec_{n}"))?, load(&format!("matmul_{n}"))?]))
@@ -1106,6 +1559,9 @@ fn init_device() -> Result<CudaGpu, String> {
             silu_mul,
             add,
             rms_norm,
+            rope,
+            kv_store,
+            attn,
             qkernels,
             cache: WeightCache::new(budget),
             rejected: HashSet::new(),

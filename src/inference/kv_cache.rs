@@ -15,6 +15,11 @@ pub struct LayerKvCache {
     pub values: Vec<Vec<f32>>,
     pub n_kv_heads: usize,
     pub head_dim: usize,
+    /// How many leading positions are unchanged since [`Self::mark_unchanged`]:
+    /// `clear` and `rollback` lower it. The GPU copy of the cache re-uploads
+    /// only what lies beyond it. (Editing `keys`/`values` directly bypasses
+    /// this; use the methods.)
+    unchanged: usize,
 }
 
 impl LayerKvCache {
@@ -24,7 +29,18 @@ impl LayerKvCache {
             values: Vec::new(),
             n_kv_heads,
             head_dim,
+            unchanged: 0,
         }
+    }
+
+    /// Leading positions unchanged since the last [`Self::mark_unchanged`].
+    pub fn unchanged_prefix(&self) -> usize {
+        self.unchanged.min(self.keys.len())
+    }
+
+    /// Record that the whole cache, as it is now, has been copied elsewhere.
+    pub fn mark_unchanged(&mut self) {
+        self.unchanged = self.keys.len();
     }
 
     /// Append key/value for the current position
@@ -75,6 +91,7 @@ impl LayerKvCache {
     pub fn clear(&mut self) {
         self.keys.clear();
         self.values.clear();
+        self.unchanged = 0;
     }
 
     /// Rollback to a given sequence length (discard positions >= new_len)
@@ -82,6 +99,7 @@ impl LayerKvCache {
     pub fn rollback(&mut self, new_len: usize) {
         self.keys.truncate(new_len);
         self.values.truncate(new_len);
+        self.unchanged = self.unchanged.min(new_len);
     }
 }
 
@@ -89,6 +107,9 @@ impl LayerKvCache {
 pub struct KvCache {
     layers: Vec<LayerKvCache>,
     max_seq_len: usize,
+    /// A copy in VRAM for decoding on the GPU; the layers above stay the
+    /// authoritative copy. Boxed: most caches never use it.
+    gpu: Box<crate::cuda::GpuKv>,
 }
 
 impl KvCache {
@@ -103,7 +124,18 @@ impl KvCache {
         Self {
             layers,
             max_seq_len,
+            gpu: Default::default(),
         }
+    }
+
+    /// The layers and the GPU copy, borrowed together.
+    pub fn parts_mut(&mut self) -> (&mut [LayerKvCache], &mut crate::cuda::GpuKv) {
+        (&mut self.layers, &mut self.gpu)
+    }
+
+    /// The most positions this cache holds.
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
     }
 
     /// Get mutable reference to a layer's KV cache
@@ -174,6 +206,28 @@ mod tests {
 
         let v = cache.layer(0).value_at(0, 0);
         assert_eq!(v[0], 2.0);
+    }
+
+    #[test]
+    fn test_unchanged_prefix_tracks_clear_and_rollback() {
+        let mut l = LayerKvCache::new(1, 2);
+        let row = |x: f32| vec![x; 2];
+        for i in 0..4 {
+            l.append(row(i as f32), row(i as f32));
+        }
+        assert_eq!(l.unchanged_prefix(), 0);
+        l.mark_unchanged();
+        assert_eq!(l.unchanged_prefix(), 4);
+        l.append(row(9.0), row(9.0));
+        assert_eq!(l.unchanged_prefix(), 4, "appending changes nothing earlier");
+        l.rollback(2);
+        l.append(row(7.0), row(7.0));
+        l.append(row(7.0), row(7.0));
+        assert_eq!(l.unchanged_prefix(), 2, "positions 2.. were replaced");
+        l.mark_unchanged();
+        l.clear();
+        l.append(row(1.0), row(1.0));
+        assert_eq!(l.unchanged_prefix(), 0);
     }
 
     #[test]
