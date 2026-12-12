@@ -476,6 +476,10 @@ fn main() -> Result<()> {
             );
 
             let gguf = model::gguf::GgufFile::open(&model)?;
+            if gguf.architecture() == inference::qwen3next::ARCH {
+                let sampler = inference::sampler::Sampler::new(temperature, top_k, top_p);
+                return inference::qwen3next::run_prompt(&model, &prompt, max_tokens, &sampler);
+            }
             println!(
                 "Model loaded: {} tensors, {:.2} GB",
                 gguf.tensors.len(),
@@ -868,6 +872,22 @@ fn main() -> Result<()> {
             info!("Loading model: {}", model.display());
 
             let gguf = model::gguf::GgufFile::open(&model)?;
+            if gguf.architecture() == inference::qwen3next::ARCH {
+                let sampler = inference::sampler::Sampler::with_penalties(
+                    temperature,
+                    top_k,
+                    top_p,
+                    repetition_penalty,
+                    0.0,
+                    0.0,
+                );
+                return inference::qwen3next::run_chat(
+                    &model,
+                    system.as_deref(),
+                    max_tokens,
+                    &sampler,
+                );
+            }
             let loader = ssd::streamer::SsdStreamer::new(&model, budget)?;
             let mut cache = model::cache::LayerCache::new(budget);
 

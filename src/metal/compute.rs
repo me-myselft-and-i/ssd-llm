@@ -556,7 +556,7 @@ pub fn matvec_f32_simd_scalar(w: &[f32], x: &[f32], out_dim: usize, in_dim: usiz
 }
 
 #[inline]
-fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
     const L: usize = 16;
     let mut acc = [0.0f32; L];
     let (ac, ar) = a.as_chunks::<L>();

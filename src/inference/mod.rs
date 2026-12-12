@@ -3,6 +3,7 @@ pub mod awq;
 pub mod chat;
 
 pub mod batch_scheduler;
+pub mod bpe_gpt2;
 pub mod chat_template;
 pub mod feed_forward;
 pub mod flash_attention;
@@ -19,6 +20,7 @@ pub mod paged_attention;
 pub mod perplexity;
 pub mod prompt_cache;
 pub mod quantized_kv_cache;
+pub mod qwen3next;
 pub mod rope_scaling;
 pub mod sampler;
 pub mod sliding_window;

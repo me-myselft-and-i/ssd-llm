@@ -185,6 +185,10 @@ impl fmt::Display for MetadataValue {
 impl MetadataValue {
     pub fn as_u32(&self) -> Option<u32> {
         match self {
+            Self::UInt8(v) => Some(u32::from(*v)),
+            Self::UInt16(v) => Some(u32::from(*v)),
+            Self::Int8(v) => u32::try_from(*v).ok(),
+            Self::Int16(v) => u32::try_from(*v).ok(),
             Self::UInt32(v) => Some(*v),
             Self::Int32(v) => Some(*v as u32),
             Self::UInt64(v) => Some(*v as u32),
@@ -192,10 +196,18 @@ impl MetadataValue {
         }
     }
 
+    /// Any integer type, so callers needn't know which width a writer chose
+    /// (llama.cpp writes `split.count` as u16, for example).
     pub fn as_u64(&self) -> Option<u64> {
         match self {
+            Self::UInt8(v) => Some(u64::from(*v)),
+            Self::UInt16(v) => Some(u64::from(*v)),
+            Self::UInt32(v) => Some(u64::from(*v)),
             Self::UInt64(v) => Some(*v),
-            Self::UInt32(v) => Some(*v as u64),
+            Self::Int8(v) => u64::try_from(*v).ok(),
+            Self::Int16(v) => u64::try_from(*v).ok(),
+            Self::Int32(v) => u64::try_from(*v).ok(),
+            Self::Int64(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -483,5 +495,23 @@ fn read_metadata_value_typed<R: Read>(reader: &mut R, value_type: u32) -> Result
         11 => Ok(MetadataValue::Int64(reader.read_i64::<LittleEndian>()?)),
         12 => Ok(MetadataValue::Float64(reader.read_f64::<LittleEndian>()?)),
         _ => bail!("Unknown metadata value type: {}", value_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MetadataValue as V;
+
+    #[test]
+    fn test_integer_accessors_accept_every_width() {
+        // llama.cpp's gguf-split writes split.count as u16.
+        assert_eq!(V::UInt16(4).as_u32(), Some(4));
+        assert_eq!(V::UInt8(3).as_u32(), Some(3));
+        assert_eq!(V::UInt16(4).as_u64(), Some(4));
+        assert_eq!(V::Int32(7).as_u64(), Some(7));
+        assert_eq!(V::Int64(9).as_u64(), Some(9));
+        assert_eq!(V::Int16(-1).as_u32(), None);
+        assert_eq!(V::Int64(-1).as_u64(), None);
+        assert_eq!(V::Float32(1.0).as_u64(), None);
     }
 }

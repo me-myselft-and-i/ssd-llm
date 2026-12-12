@@ -1,6 +1,11 @@
-//! Splitting CPU work across threads with `std::thread::scope` (no thread
-//! pool dependency). Used by the CPU matvecs, dequantization and fp16
-//! conversion for GPU upload.
+//! Splitting CPU work across a persistent pool of worker threads. Used by
+//! the CPU matvecs, dequantization and fp16 conversion for GPU upload.
+//!
+//! The pool matters: starting and joining 16 threads costs about 2 ms on
+//! Windows, and a token of a large MoE model makes hundreds of parallel
+//! calls.
+
+use rayon::prelude::*;
 
 /// Below this much work (roughly multiply-adds or element operations),
 /// starting threads costs more than it saves.
@@ -22,6 +27,21 @@ pub fn cpu_threads() -> usize {
                     .unwrap_or(1)
                     .min(16)
             })
+    })
+}
+
+/// Chunks per worker thread: more, smaller chunks let fast cores take over
+/// work from slow ones (hybrid CPUs have both).
+const CHUNKS_PER_THREAD: usize = 4;
+
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cpu_threads())
+            .thread_name(|i| format!("ssd-llm-worker-{i}"))
+            .build()
+            .expect("failed to start the worker thread pool")
     })
 }
 
@@ -51,19 +71,12 @@ where
         f(0, out);
         return;
     }
-    let chunk_rows = rows.div_ceil(threads);
+    let chunk_rows = rows.div_ceil(threads * CHUNKS_PER_THREAD).max(1);
     let chunk = chunk_rows * row_len;
-    std::thread::scope(|s| {
-        let f = &f;
-        let mut chunks = out.chunks_mut(chunk).enumerate();
-        // Run the first chunk on this thread instead of idling.
-        let first = chunks.next();
-        for (i, ys) in chunks {
-            s.spawn(move || f(i * chunk_rows, ys));
-        }
-        if let Some((_, ys)) = first {
-            f(0, ys);
-        }
+    pool().install(|| {
+        out.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(i, ys)| f(i * chunk_rows, ys));
     });
 }
 
