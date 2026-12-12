@@ -2149,6 +2149,27 @@ mod tests {
     }
 
     #[test]
+    fn test_has_quant_kernel_matches_the_kernel_formats() {
+        for dtype in [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::IQ4NL,
+        ] {
+            assert_eq!(
+                super::super::has_quant_kernel(dtype),
+                QFmt::of(dtype).is_some(),
+                "{dtype:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cuda_declines_small_or_short_inputs() {
         let Some(g) = gpu() else { return };
         let w = data(64 * 64, 11);

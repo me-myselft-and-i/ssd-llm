@@ -100,6 +100,16 @@ pub struct DecodeShape {
     pub eps: f32,
 }
 
+/// Whether the GPU multiplies matrices of this type in their GGUF block
+/// layout (`matvec_<fmt>`/`matmul_<fmt>` in `kernels.cu`). Matrices of
+/// other types would be converted to fp16, which changes their values.
+pub fn has_quant_kernel(dtype: GgmlType) -> bool {
+    matches!(
+        dtype,
+        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    )
+}
+
 /// Matrices smaller than this many elements stay on the CPU.
 #[allow(dead_code)]
 pub const MIN_GPU_ELEMENTS: usize = 1 << 16;

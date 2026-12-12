@@ -153,7 +153,7 @@ ssd-llm chat models/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf
 
 - The prompt is wrapped in the ChatML template unless it already contains `<|im_start|>`. `chat` keeps the conversation state between turns, so earlier turns are not reprocessed.
 - The model is 80B parameters with 3B active per token (512 experts, 10 used per token). Only the experts a token selects are read, straight from the memory-mapped files. Run it from an SSD, and with enough RAM for the OS to keep the files cached (about 48 GB for Q4_K_M) if you want speed after the first few tokens.
-- It runs on the CPU. Q4_K and Q6_K weights use AVX2 kernels when the CPU has AVX2 and FMA. `--memory-budget`, the layer cache and the CUDA backend don't apply.
+- With the CUDA backend, the attention and DeltaNet projections, dense feed-forwards and the output head run on the GPU when their weights are Q4_0, Q8_0, Q4_K, Q5_K or Q6_K and fit in VRAM; the experts, the recurrent state updates and attention itself stay on the CPU. Q4_K and Q6_K weights use AVX2 kernels on the CPU when it has AVX2 and FMA. `--memory-budget` and the layer cache don't apply.
 - `serve` answers `/api/generate`, `/api/chat` and `/v1/chat/completions` with the ChatML template. It keeps the model state after recent prompts and replies (up to 2 GiB), so when a chat client resends the conversation with a new message, only the new part is processed. The recurrent layers can't be rewound, so this works when the earlier messages are unchanged; editing an older message processes the conversation again. Requests that run the model take turns; the others (`/api/tags`, `/api/ps`, `/health`, ...) are answered right away.
 - Not supported yet for this architecture: embeddings, speculative decoding, LoRA and grammars.
 
@@ -179,7 +179,7 @@ ssd-llm serve qwen3.5:9b --port 8080
 - Qwen3.5 thinks before answering: replies start with a `<think>` block, which can use up a small `--max-tokens`.
 - Image input is not supported; Ollama's vision projector file is ignored.
 - Multi-token prediction layers, if a file has them, are skipped.
-- Qwen3.5 9B Q4_K_M runs at about 5 tok/s on a 16-core laptop CPU.
+- Qwen3.5 9B Q4_K_M fits in 8 GB of VRAM: on an RTX 5070 Laptop it prefills at about 38 tok/s and generates at 16–23 tok/s (5 tok/s on the CPU alone).
 
 ## Quick Start
 
