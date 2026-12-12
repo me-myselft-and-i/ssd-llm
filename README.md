@@ -157,6 +157,16 @@ ssd-llm chat models/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf
 - `serve` answers `/api/generate`, `/api/chat` and `/v1/chat/completions` with the ChatML template. It keeps the model state after recent prompts and replies (up to 2 GiB), so when a chat client resends the conversation with a new message, only the new part is processed. The recurrent layers can't be rewound, so this works when the earlier messages are unchanged; editing an older message processes the conversation again. Requests that run the model take turns; the others (`/api/tags`, `/api/ps`, `/health`, ...) are answered right away.
 - Not supported yet for this architecture: embeddings, speculative decoding, LoRA and grammars.
 
+#### Qwen3.8-Flash-Next (`qwen4exp`, experimental)
+
+The same commands run the `qwen4exp` architecture, a preview of the next Qwen design, such as [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF). It keeps Qwen3-Next's layers and adds:
+
+- four parallel copies of the hidden state ("hyper-connections"), blended by learned gates before each block and updated with per-copy weights after it;
+- an n-gram embedding table on one layer: the last 2–3 tokens are hashed into rows of a large table, which is the whole second GGUF file (28.8 GB for the IQ1_M release). Only 16 short rows are read per token, so the file can stay on the SSD;
+- sparse attention on the full-attention layers, which picks the 2048 most relevant past tokens. **Not implemented yet:** up to 2048 tokens of context it gives the same result as ordinary attention, so ssd-llm runs these models up to 2048 tokens and stops with an error beyond that.
+
+The model is still experimental: its multi-token prediction head and image input are not used.
+
 ## Quick Start
 
 ```bash
