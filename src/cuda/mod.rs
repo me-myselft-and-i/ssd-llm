@@ -5,10 +5,12 @@
 //! the CPU) on machines without an NVIDIA GPU.
 //!
 //! What runs on the GPU: the large matrix-vector products that dominate decode
-//! time (fused Q/K/V projection, attention output projection, SwiGLU FFN, and
-//! the vocabulary projection). Norms, RoPE, softmax and attention scores stay
-//! on the CPU: they touch a few kilobytes, so a PCIe round trip would cost more
-//! than the work.
+//! time (Q/K/V, attention output and SwiGLU FFN projections, and the
+//! vocabulary projection). When every layer of a dense model fits in VRAM, a
+//! decoded token runs through all of them on the GPU in one round trip
+//! ([`CudaGpu::decode_token`]), with norms, RoPE and attention there too over
+//! a VRAM copy of the KV cache. Otherwise those small steps run on the CPU
+//! between per-layer GPU calls.
 //!
 //! Weights live in VRAM in a budgeted cache (see `cache.rs`): either as fp16
 //! (the `*_f32` entry points, given decoded weights), or in their original
@@ -49,6 +51,55 @@ impl QMatrix<'_> {
     }
 }
 
+/// One dense Llama-style layer, as stored in the GGUF file, for
+/// [`CudaGpu::decode_token`].
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeLayer<'a> {
+    pub q: QMatrix<'a>,
+    pub k: QMatrix<'a>,
+    pub v: QMatrix<'a>,
+    pub o: QMatrix<'a>,
+    pub gate: QMatrix<'a>,
+    pub up: QMatrix<'a>,
+    pub down: QMatrix<'a>,
+    /// RMSNorm weights: F32 tensors of one row of `n_embd`.
+    pub attn_norm: QMatrix<'a>,
+    pub ffn_norm: QMatrix<'a>,
+}
+
+impl DecodeLayer<'_> {
+    /// Whether the shapes fit a layer with these dimensions.
+    pub fn fits(&self, n_embd: usize, q_dim: usize, kv_dim: usize) -> bool {
+        let n_ff = self.gate.rows;
+        let dims = [
+            (self.q, q_dim, n_embd),
+            (self.k, kv_dim, n_embd),
+            (self.v, kv_dim, n_embd),
+            (self.o, n_embd, q_dim),
+            (self.gate, n_ff, n_embd),
+            (self.up, n_ff, n_embd),
+            (self.down, n_embd, n_ff),
+            (self.attn_norm, 1, n_embd),
+            (self.ffn_norm, 1, n_embd),
+        ];
+        dims.iter()
+            .all(|(m, r, c)| (m.rows, m.cols) == (*r, *c) && m.is_well_formed())
+            && [self.attn_norm, self.ffn_norm]
+                .iter()
+                .all(|m| m.dtype == GgmlType::F32)
+    }
+}
+
+/// The attention settings [`CudaGpu::decode_token`] needs.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeShape {
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub rope_theta: f32,
+    pub eps: f32,
+}
+
 /// Matrices smaller than this many elements stay on the CPU.
 #[allow(dead_code)]
 pub const MIN_GPU_ELEMENTS: usize = 1 << 16;
@@ -58,7 +109,12 @@ mod backend;
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use backend::random_quant_matrix;
 #[cfg(feature = "cuda")]
-pub use backend::CudaGpu;
+pub use backend::{CudaGpu, GpuKv};
+
+/// Without CUDA there is no copy of the KV cache to keep.
+#[cfg(not(feature = "cuda"))]
+#[derive(Default)]
+pub struct GpuKv;
 
 #[cfg(not(feature = "cuda"))]
 mod stub {
@@ -156,6 +212,16 @@ mod stub {
             _: &[f32],
             _: f32,
             _: &[f32],
+            _: &mut [f32],
+            _: usize,
+        ) -> bool {
+            false
+        }
+        pub fn decode_token(
+            &self,
+            _: &[super::DecodeLayer],
+            _: &super::DecodeShape,
+            _: &mut crate::inference::kv_cache::KvCache,
             _: &mut [f32],
             _: usize,
         ) -> bool {

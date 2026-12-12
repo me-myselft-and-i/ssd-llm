@@ -356,3 +356,105 @@ extern "C" __global__ void rms_norm_rows(const float* __restrict__ x, const floa
     float inv = 1.0f / sqrtf(part[0] / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
 }
+
+// ---- Single-token decode: RoPE, KV store and attention ---------------------
+
+// Sum and max over a warp, valid in every lane.
+__device__ __forceinline__ float warp_allsum(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_allmax(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// Sum (or max) over the block, returned to every thread. `red` holds 32 floats.
+__device__ float block_reduce(float v, float* red, bool is_max) {
+    const float neg_inf = __int_as_float(0xff800000);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    v = is_max ? warp_allmax(v) : warp_allsum(v);
+    __syncthreads();  // `red` may still be read from an earlier call
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    v = lane < (int)(blockDim.x >> 5) ? red[lane] : (is_max ? neg_inf : 0.0f);
+    return is_max ? warp_allmax(v) : warp_allsum(v);
+}
+
+// RoPE on the adjacent pairs (x[2i], x[2i+1]) of `n_heads` heads, as
+// rope_f32_multi_head does on the CPU. One thread per pair.
+extern "C" __global__ void rope_pairs(float* __restrict__ x, int n_heads, int head_dim,
+                                      int pos, float theta) {
+    int half = head_dim >> 1;
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_heads * half) return;
+    int h = t / half, i = t - h * half;
+    float freq = 1.0f / powf(theta, (float)(2 * i) / (float)head_dim);
+    float s, c;
+    sincosf((float)pos * freq, &s, &c);
+    float* p = x + (size_t)h * head_dim + 2 * i;
+    float x0 = p[0], x1 = p[1];
+    p[0] = x0 * c - x1 * s;
+    p[1] = x0 * s + x1 * c;
+}
+
+// The new token's K and V (`kv`: K then V, kv_dim each) into the layer's
+// cache rows for its position, and into `out` for the copy to the host.
+extern "C" __global__ void kv_store(const float* __restrict__ kv, float* __restrict__ k_row,
+                                    float* __restrict__ v_row, float* __restrict__ out,
+                                    int kv_dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * kv_dim) return;
+    float v = kv[i];
+    if (i < kv_dim) k_row[i] = v;
+    else v_row[i - kv_dim] = v;
+    out[i] = v;
+}
+
+// Attention of one query over `seq_len` cached positions (K, V: rows of
+// n_head_kv * head_dim). One block per query head: warps compute the q.k
+// scores, then each thread one output dimension. `scores` is scratch with
+// `stride` floats per head.
+extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ K,
+                                       const float* __restrict__ V, float* __restrict__ out,
+                                       float* __restrict__ scores, int seq_len, int stride,
+                                       int n_head, int n_head_kv, int head_dim, float scale) {
+    __shared__ float red[32];
+    const float neg_inf = __int_as_float(0xff800000);
+    int h = blockIdx.x;
+    int group = max(n_head / max(n_head_kv, 1), 1);
+    int kvh = min(h / group, n_head_kv - 1);
+    size_t kv_dim = (size_t)n_head_kv * head_dim;
+    const float* qh = q + (size_t)h * head_dim;
+    float* s = scores + (size_t)h * stride;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, n_warps = blockDim.x >> 5;
+
+    float mx = neg_inf;
+    for (int t = warp; t < seq_len; t += n_warps) {
+        const float* kt = K + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        float d = 0.0f;
+        for (int i = lane; i < head_dim; i += 32) d += qh[i] * kt[i];
+        d = warp_allsum(d) * scale;
+        if (lane == 0) s[t] = d;
+        mx = fmaxf(mx, d);
+    }
+    mx = block_reduce(mx, red, true);  // also makes every score visible
+
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+        float e = expf(s[t] - mx);
+        s[t] = e;
+        sum += e;
+    }
+    sum = block_reduce(sum, red, false);
+    float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        const float* vd = V + (size_t)kvh * head_dim + d;
+        float acc = 0.0f;
+        for (int t = 0; t < seq_len; ++t) acc += s[t] * inv * vd[(size_t)t * kv_dim];
+        out[(size_t)h * head_dim + d] = acc;
+    }
+}
