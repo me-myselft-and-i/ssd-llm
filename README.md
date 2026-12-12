@@ -167,6 +167,20 @@ The same commands run the `qwen4exp` architecture, a preview of the next Qwen de
 
 The model is still experimental: its multi-token prediction head and image input are not used.
 
+#### Qwen3.5 (`qwen35`, `qwen35moe`)
+
+Qwen3.5 uses the same hybrid layers. The dense models (`qwen35`, e.g. Qwen3.5 9B) have one ordinary feed-forward per layer instead of experts; the MoE models (`qwen35moe`) have experts like Qwen3-Next. They run with the same commands, including by Ollama name:
+
+```bash
+ssd-llm run qwen3.5:9b --prompt "Write a Rust function that reverses a string." --temperature 0
+ssd-llm serve qwen3.5:9b --port 8080
+```
+
+- Qwen3.5 thinks before answering: replies start with a `<think>` block, which can use up a small `--max-tokens`.
+- Image input is not supported; Ollama's vision projector file is ignored.
+- Multi-token prediction layers, if a file has them, are skipped.
+- Qwen3.5 9B Q4_K_M runs at about 5 tok/s on a 16-core laptop CPU.
+
 ## Quick Start
 
 ```bash
