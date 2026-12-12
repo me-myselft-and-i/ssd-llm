@@ -53,46 +53,69 @@ pub struct ServerConfig {
     pub prompt_cache_dir: Option<PathBuf>,
 }
 
-/// Model context shared across requests
+/// The loaded model, shared by the connection threads. The fields outside
+/// `engine` are read-only, so requests that only describe the model are
+/// answered while another request is generating.
 struct ModelContext {
     gguf: GgufFile,
-    streamer: SsdStreamer,
-    cache: LayerCache,
     model_name: String,
     model_path: PathBuf,
-    adaptive_pinner: Option<crate::model::cache::AdaptiveLayerPinner>,
     /// Set for a Qwen3-Next model, which has its own forward pass and
-    /// tokenizer; `gguf`, `streamer` and `cache` are then unused.
+    /// tokenizer; `gguf` then only describes the model.
     qwen: Option<qwen3next::Session<'static>>,
+    /// Everything generation changes. Held for a whole request, so requests
+    /// that run the model take turns.
+    engine: Mutex<Engine>,
 }
 
+struct Engine {
+    streamer: SsdStreamer,
+    cache: LayerCache,
+    #[allow(dead_code)]
+    adaptive_pinner: Option<crate::model::cache::AdaptiveLayerPinner>,
+    /// Qwen3-Next states after recent prompts and replies, so a chat that
+    /// resends its history only processes the new messages.
+    conversations: qwen3next::CheckpointCache,
+}
+
+/// Memory for [`Engine::conversations`]. One Qwen3-Coder-Next checkpoint
+/// is about 75 MB plus 48 KB per token of context.
+const CONVERSATION_CACHE_BYTES: usize = 2 << 30;
+
+/// Connections handled at once; more are answered with 503.
+const MAX_CONNECTIONS: usize = 64;
+
 impl ModelContext {
-    fn is_qwen(ctx: &Mutex<ModelContext>) -> bool {
-        ctx.lock().unwrap().qwen.is_some()
+    /// The generation state. A panic in an earlier request leaves it usable:
+    /// every request starts its own generation.
+    fn engine(&self) -> std::sync::MutexGuard<'_, Engine> {
+        self.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Generate the whole reply to `prompt`.
-    fn generate(&mut self, prompt: &str, config: &InferenceConfig) -> Result<GenerationResult> {
+    fn generate(
+        &self,
+        engine: &mut Engine,
+        prompt: &str,
+        config: &InferenceConfig,
+    ) -> Result<GenerationResult> {
         if self.qwen.is_none() {
             return transformer::generate(
                 &self.gguf,
-                &self.streamer,
-                &mut self.cache,
+                &engine.streamer,
+                &mut engine.cache,
                 prompt,
                 config,
             );
         }
         let sampler = transformer::build_sampler(config);
         let start = Instant::now();
-        let mut gen = self.stream(prompt, config, &sampler)?;
+        let mut gen = self.stream(engine, prompt, config, &sampler)?;
         let mut text = String::new();
         while let Some(piece) = gen.next_token()? {
             text.push_str(&piece);
         }
-        let TokenStream::Qwen(gen) = gen else {
-            unreachable!("a Qwen3-Next model streams through qwen3next")
-        };
-        let stats = gen.stats();
+        let stats = gen.stats().expect("a Qwen3-Next reply has stats");
         Ok(GenerationResult {
             text,
             token_count: stats.generated,
@@ -105,39 +128,57 @@ impl ModelContext {
     /// Start a reply to `prompt` that is read one piece at a time.
     /// `sampler` is used by Qwen3-Next; the Llama path builds its own.
     fn stream<'c>(
-        &'c mut self,
+        &'c self,
+        engine: &'c mut Engine,
         prompt: &str,
         config: &InferenceConfig,
         sampler: &'c Sampler,
     ) -> Result<TokenStream<'c>> {
-        match &self.qwen {
-            Some(session) => {
-                let tokens = session.tokenizer.encode(prompt);
-                let gen = session
-                    .start(
-                        session.model.new_state(),
-                        &tokens,
-                        config.max_tokens,
-                        sampler,
-                    )?
-                    .stop_at(&config.stop_sequences);
-                Ok(TokenStream::Qwen(gen))
-            }
-            None => Ok(TokenStream::Llama(transformer::generate_streaming(
+        let Some(session) = &self.qwen else {
+            return Ok(TokenStream::Llama(transformer::generate_streaming(
                 &self.gguf,
-                &self.streamer,
-                &mut self.cache,
+                &engine.streamer,
+                &mut engine.cache,
                 prompt,
                 config,
-            )?)),
+            )?));
+        };
+        let tokens = session.tokenizer.encode(prompt);
+        let cache = &mut engine.conversations;
+        let from = cache.take_best(&tokens);
+        let gen = session
+            .resume(from, &tokens, config.max_tokens, sampler)?
+            .stop_at(&config.stop_sequences);
+        let stats = gen.stats();
+        info!(
+            "Prompt: {} tokens, {} reused from the conversation cache, {} processed in {:.1}s",
+            tokens.len(),
+            gen.reused_tokens(),
+            tokens.len() - gen.reused_tokens(),
+            stats.prefill_secs
+        );
+        // Kept now, so a regenerated reply or an edited last message can
+        // continue from it even if this request is cut off.
+        if let Some(cp) = gen.prompt_checkpoint() {
+            cache.insert(cp);
         }
+        Ok(TokenStream::Qwen {
+            gen: Some(gen),
+            cache,
+            stats: None,
+        })
     }
 }
 
 /// A reply being generated by whichever kind of model the server loaded.
 enum TokenStream<'c> {
     Llama(transformer::StreamingGenerator<'c>),
-    Qwen(qwen3next::Generation<'c, 'static>),
+    Qwen {
+        /// `None` once the reply is complete and its checkpoint stored.
+        gen: Option<qwen3next::Generation<'c, 'static>>,
+        cache: &'c mut qwen3next::CheckpointCache,
+        stats: Option<qwen3next::GenStats>,
+    },
 }
 
 impl TokenStream<'_> {
@@ -145,12 +186,29 @@ impl TokenStream<'_> {
     fn next_token(&mut self) -> Result<Option<String>> {
         match self {
             TokenStream::Llama(gen) => gen.next_token(),
-            TokenStream::Qwen(gen) => loop {
-                match gen.next_token()? {
-                    Some(piece) if piece.is_empty() => continue,
-                    other => return Ok(other),
+            TokenStream::Qwen { gen, cache, stats } => {
+                let Some(g) = gen else {
+                    return Ok(None);
+                };
+                while let Some(piece) = g.next_token()? {
+                    if !piece.is_empty() {
+                        return Ok(Some(piece));
+                    }
                 }
-            },
+                // The reply is complete: keep its checkpoint for the next turn.
+                let g = gen.take().expect("checked above");
+                *stats = Some(g.stats());
+                cache.insert(g.finish_checkpoint()?);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Qwen3-Next's statistics, once the reply is complete.
+    fn stats(&self) -> Option<qwen3next::GenStats> {
+        match self {
+            TokenStream::Qwen { stats, .. } => stats.clone(),
+            TokenStream::Llama(_) => None,
         }
     }
 }
@@ -226,15 +284,19 @@ impl ApiServer {
             None
         };
 
-        let ctx = Arc::new(Mutex::new(ModelContext {
+        let ctx = Arc::new(ModelContext {
             gguf,
-            streamer,
-            cache,
             model_name,
             model_path: self.config.model_path.clone(),
-            adaptive_pinner,
             qwen,
-        }));
+            engine: Mutex::new(Engine {
+                streamer,
+                cache,
+                adaptive_pinner,
+                conversations: qwen3next::CheckpointCache::new(CONVERSATION_CACHE_BYTES),
+            }),
+        });
+        let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         // Persistent prompt cache: load from disk on startup
         let prompt_cache_path = self.config.prompt_cache_dir.as_ref().map(|dir| {
@@ -277,9 +339,27 @@ impl ApiServer {
                         error!("Could not configure connection: {}", e);
                         continue;
                     }
+                    // One thread per connection: requests that only read
+                    // model information don't wait for a generation.
+                    if open_connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        open_connections.fetch_sub(1, Ordering::SeqCst);
+                        let mut stream = stream;
+                        let _ = send_response(&mut stream, 503, "Too many connections");
+                        continue;
+                    }
                     let ctx = Arc::clone(&ctx);
-                    if let Err(e) = handle_connection(stream, &ctx) {
-                        error!("Request error: {}", e);
+                    let open = Arc::clone(&open_connections);
+                    let spawned = std::thread::Builder::new()
+                        .name("ssd-llm-request".into())
+                        .spawn(move || {
+                            if let Err(e) = handle_connection(stream, &ctx) {
+                                error!("Request error: {}", e);
+                            }
+                            open.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    if let Err(e) = spawned {
+                        open_connections.fetch_sub(1, Ordering::SeqCst);
+                        error!("Could not start a request thread: {}", e);
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -340,7 +420,17 @@ fn prepare_connection(stream: &TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))
 }
 
-fn handle_connection(mut stream: TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
+/// The value of a `Content-Length` header line. Header names are
+/// case-insensitive: Node's fetch, for one, sends `content-length`.
+fn content_length_header(line: &str) -> Option<usize> {
+    let (name, value) = line.split_once(':')?;
+    if !name.trim().eq_ignore_ascii_case("content-length") {
+        return None;
+    }
+    Some(value.trim().parse().unwrap_or(0))
+}
+
+fn handle_connection(mut stream: TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -361,8 +451,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> R
         if trimmed.is_empty() {
             break;
         }
-        if let Some(val) = trimmed.strip_prefix("Content-Length:") {
-            content_length = val.trim().parse().unwrap_or(0);
+        if let Some(n) = content_length_header(&trimmed) {
+            content_length = n;
         }
     }
 
@@ -404,8 +494,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> R
     }
 }
 
-fn handle_tags(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_tags(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let resp = format!(
         r#"{{"models":[{{"name":"{}","size":{},"digest":"local","details":{{"family":"{}","parameter_size":"{}B","quantization_level":"local"}}}}]}}"#,
         ctx.model_name,
@@ -416,8 +505,7 @@ fn handle_tags(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result
     send_json_response(stream, 200, &resp)
 }
 
-fn handle_show(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_show(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let info = crate::api::ollama_manage::model_info_from_gguf(
         &ctx.gguf,
         &ctx.model_name,
@@ -429,11 +517,7 @@ fn handle_show(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result
 
 /// Ollama-compatible /api/embed endpoint
 /// Accepts: {"model": "...", "input": "text"} or {"model": "...", "input": ["text1", "text2"]}
-fn handle_ollama_embed(
-    stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
-    body: &str,
-) -> Result<()> {
+fn handle_ollama_embed(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     // Extract input(s) — reuse the OpenAI input parser
     let inputs = extract_embedding_inputs(body);
     if inputs.is_empty() {
@@ -443,19 +527,18 @@ fn handle_ollama_embed(
             r#"{"error":"'input' is required (string or array of strings)"}"#,
         );
     }
-    if ModelContext::is_qwen(ctx) {
+    if ctx.qwen.is_some() {
         let resp = format!(r#"{{"error":"{QWEN_NO_EMBEDDINGS}"}}"#);
         return send_json_response(stream, 501, &resp);
     }
 
-    let mut ctx = ctx.lock().unwrap();
-    let ModelContext {
-        ref gguf,
+    let (gguf, model_name) = (&ctx.gguf, &ctx.model_name);
+    let mut engine = ctx.engine();
+    let Engine {
         ref streamer,
         ref mut cache,
-        ref model_name,
         ..
-    } = *ctx;
+    } = *engine;
 
     let mut embeddings = Vec::new();
     let mut total_tokens = 0usize;
@@ -513,8 +596,7 @@ fn handle_api_delete(stream: &mut TcpStream, body: &str) -> Result<()> {
     send_json_response(stream, status, &json)
 }
 
-fn handle_ps(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_ps(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let quantization = crate::api::ollama_manage::detect_quantization_pub(&ctx.gguf);
     let json = crate::api::ollama_manage::running_model_json(
         &ctx.model_name,
@@ -544,29 +626,23 @@ fn handle_version(stream: &mut TcpStream) -> Result<()> {
     )
 }
 
-fn handle_health(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_health(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let metrics = crate::api::metrics::MetricsCollector::new();
     let json = metrics.health_json(&ctx.model_name, true);
     send_json_response(stream, 200, &json)
 }
 
-fn handle_metrics(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_metrics(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let metrics = crate::api::metrics::MetricsCollector::new();
     // Check Accept header for prometheus format (simplified — always return JSON for now)
     let json = metrics.metrics_json(&ctx.model_name, 0);
     send_json_response(stream, 200, &json)
 }
 
-fn handle_generate(
-    stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
-    body: &str,
-) -> Result<()> {
+fn handle_generate(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     let mut prompt = extract_json_string(body, "prompt").unwrap_or_default();
     // Ollama applies the model's template unless the request is raw.
-    if ModelContext::is_qwen(ctx) && !extract_json_bool(body, "raw").unwrap_or(false) {
+    if ctx.qwen.is_some() && !extract_json_bool(body, "raw").unwrap_or(false) {
         let system = extract_json_string(body, "system");
         prompt = qwen3next::chat_prompt(system.as_deref(), &prompt);
     }
@@ -607,11 +683,11 @@ fn handle_generate(
         return handle_generate_streaming(stream, ctx, &prompt, &config);
     }
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
+    let mut engine = ctx.engine();
     let start = Instant::now();
 
-    match ctx.generate(&prompt, &config) {
+    match ctx.generate(&mut engine, &prompt, &config) {
         Ok(result) => {
             let elapsed = start.elapsed();
             let resp = format!(
@@ -635,20 +711,20 @@ fn handle_generate(
 /// Handle streaming generate — sends one JSON object per token via chunked transfer
 fn handle_generate_streaming(
     stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
+    ctx: &Arc<ModelContext>,
     prompt: &str,
     config: &InferenceConfig,
 ) -> Result<()> {
     // Send chunked response header
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
+    let mut engine = ctx.engine();
     let sampler = transformer::build_sampler(config);
     let start = Instant::now();
 
     // Use the streaming generator
-    match ctx.stream(prompt, config, &sampler) {
+    match ctx.stream(&mut engine, prompt, config, &sampler) {
         Ok(mut gen) => {
             let mut total_tokens = 0usize;
             while let Some(token_text) = gen.next_token()? {
@@ -688,9 +764,9 @@ fn handle_generate_streaming(
     }
 }
 
-fn handle_chat(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>, body: &str) -> Result<()> {
+fn handle_chat(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     let messages = extract_chat_messages(body);
-    let prompt = if ModelContext::is_qwen(ctx) && !messages.is_empty() {
+    let prompt = if ctx.qwen.is_some() && !messages.is_empty() {
         format_chat(&messages, ChatTemplateFormat::ChatML)
     } else {
         extract_last_message_content(body).unwrap_or_default()
@@ -719,11 +795,11 @@ fn handle_chat(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>, body: &st
         return handle_chat_streaming(stream, ctx, &prompt, &config);
     }
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
+    let mut engine = ctx.engine();
     let start = Instant::now();
 
-    match ctx.generate(&prompt, &config) {
+    match ctx.generate(&mut engine, &prompt, &config) {
         Ok(result) => {
             let elapsed = start.elapsed();
             let resp = format!(
@@ -746,18 +822,18 @@ fn handle_chat(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>, body: &st
 /// Handle streaming chat — Ollama format
 fn handle_chat_streaming(
     stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
+    ctx: &Arc<ModelContext>,
     prompt: &str,
     config: &InferenceConfig,
 ) -> Result<()> {
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
+    let mut engine = ctx.engine();
     let sampler = transformer::build_sampler(config);
     let start = Instant::now();
 
-    match ctx.stream(prompt, config, &sampler) {
+    match ctx.stream(&mut engine, prompt, config, &sampler) {
         Ok(mut gen) => {
             let mut total_tokens = 0usize;
             while let Some(token_text) = gen.next_token()? {
@@ -795,11 +871,7 @@ fn handle_chat_streaming(
     }
 }
 
-fn handle_openai_chat(
-    stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
-    body: &str,
-) -> Result<()> {
+fn handle_openai_chat(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     use crate::inference::tool_use::{
         extract_tool_calls, format_tool_calls_response, format_tool_results, format_tools_prompt,
         has_tool_calls, parse_tool_messages, parse_tools, validate_tool_call, ToolChoice,
@@ -838,10 +910,7 @@ fn handle_openai_chat(
         format!("{}{}{}", base, tools_section, tool_results_section)
     } else {
         // Detect template from model name
-        let (model_name, is_qwen) = {
-            let ctx = ctx.lock().unwrap();
-            (ctx.model_name.clone(), ctx.qwen.is_some())
-        };
+        let (model_name, is_qwen) = (ctx.model_name.clone(), ctx.qwen.is_some());
         let template_name = extract_json_string(body, "chat_template");
         let format = if let Some(ref tmpl) = template_name {
             ChatTemplateFormat::from_gguf_template(tmpl)
@@ -891,9 +960,9 @@ fn handle_openai_chat(
         return handle_openai_streaming(stream, ctx, &prompt, &config);
     }
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
-    match ctx.generate(&prompt, &config) {
+    let mut engine = ctx.engine();
+    match ctx.generate(&mut engine, &prompt, &config) {
         Ok(result) => {
             // Check if the response contains tool calls
             let detected_tool_calls = if !tools.is_empty() && has_tool_calls(&result.text) {
@@ -956,16 +1025,16 @@ fn handle_openai_chat(
 /// Handle streaming OpenAI chat — SSE format
 fn handle_openai_streaming(
     stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
+    ctx: &Arc<ModelContext>,
     prompt: &str,
     config: &InferenceConfig,
 ) -> Result<()> {
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
 
-    let mut ctx = ctx.lock().unwrap();
     let model_name = ctx.model_name.clone();
+    let mut engine = ctx.engine();
     let sampler = transformer::build_sampler(config);
-    match ctx.stream(prompt, config, &sampler) {
+    match ctx.stream(&mut engine, prompt, config, &sampler) {
         Ok(mut gen) => {
             while let Some(token_text) = gen.next_token()? {
                 let chunk = format!(
@@ -993,11 +1062,7 @@ fn handle_openai_streaming(
     }
 }
 
-fn handle_embeddings(
-    stream: &mut TcpStream,
-    ctx: &Arc<Mutex<ModelContext>>,
-    body: &str,
-) -> Result<()> {
+fn handle_embeddings(stream: &mut TcpStream, ctx: &Arc<ModelContext>, body: &str) -> Result<()> {
     // Support both "input": "string" and "input": ["string", ...]
     let inputs = extract_embedding_inputs(body);
     if inputs.is_empty() {
@@ -1007,21 +1072,20 @@ fn handle_embeddings(
             r#"{"error":{"message":"'input' is required","type":"invalid_request_error"}}"#,
         );
     }
-    if ModelContext::is_qwen(ctx) {
+    if ctx.qwen.is_some() {
         let resp = format!(
             r#"{{"error":{{"message":"{QWEN_NO_EMBEDDINGS}","type":"invalid_request_error"}}}}"#
         );
         return send_json_response(stream, 501, &resp);
     }
 
-    let mut ctx = ctx.lock().unwrap();
-    let ModelContext {
-        ref gguf,
+    let (gguf, model_name) = (&ctx.gguf, &ctx.model_name);
+    let mut engine = ctx.engine();
+    let Engine {
         ref streamer,
         ref mut cache,
-        ref model_name,
         ..
-    } = *ctx;
+    } = *engine;
 
     let mut data_entries = Vec::new();
     let mut total_tokens = 0usize;
@@ -1062,8 +1126,7 @@ fn handle_embeddings(
     send_json_response(stream, 200, &resp)
 }
 
-fn handle_openai_models(stream: &mut TcpStream, ctx: &Arc<Mutex<ModelContext>>) -> Result<()> {
-    let ctx = ctx.lock().unwrap();
+fn handle_openai_models(stream: &mut TcpStream, ctx: &Arc<ModelContext>) -> Result<()> {
     let resp = format!(
         r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{},"owned_by":"ssd-llm"}}]}}"#,
         ctx.model_name,
@@ -1490,6 +1553,15 @@ mod tests {
         reader.read_exact(&mut body).unwrap();
         assert_eq!(&body, b"body");
         client.join().unwrap();
+    }
+
+    #[test]
+    fn test_content_length_header_ignores_case() {
+        assert_eq!(content_length_header("Content-Length: 12"), Some(12));
+        assert_eq!(content_length_header("content-length:7"), Some(7));
+        assert_eq!(content_length_header("CONTENT-LENGTH : 3"), Some(3));
+        assert_eq!(content_length_header("Content-Type: text/plain"), None);
+        assert_eq!(content_length_header("no colon"), None);
     }
 
     #[test]
